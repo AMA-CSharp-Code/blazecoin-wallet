@@ -155,6 +155,10 @@
         </div>
     </div>
 
+    @if (_truncated && !_loading)
+    {
+        <div class="alert alert-warning">@TruncatedNote</div>
+    }
     @if (_loading)
     {
         <p>Loading transactions…</p>
@@ -233,7 +237,7 @@
                             @if (IsCol("label")) { <div class="td @(string.IsNullOrEmpty(LabelFor(tx.Address)) ? "white-col" : "label-col")">@Highlight(LabelDisplay(tx.Address))</div> }
                             @if (IsCol("amount")) { <div class="td num @TxDisplay.ColourClass(tx.Category)">@AmountFormat.Format(tx.Amount, _amtUnit, _amtDecimals)</div> }
                             @if (IsCol("fee")) { <div class="td num @TxDisplay.ColourClass(tx.Category)">@(tx.Fee != 0 ? AmountFormat.Format(tx.Fee, _amtUnit, _amtDecimals) : "—")</div> }
-                            @if (IsCol("balance")) { <div class="td num white-col">@AmountFormat.Format(BalanceAfter(tx), _amtUnit, _amtDecimals)</div> }
+                            @if (IsCol("balance")) { <div class="td num white-col">@(_truncated ? "-" : AmountFormat.Format(BalanceAfter(tx), _amtUnit, _amtDecimals))</div> }
                             @if (IsCol("conf")) { <div class="td num white-col">@tx.Confirmations</div> }
                             @if (IsCol("block"))
                             {
@@ -320,8 +324,9 @@
 
     private string FilteredCountLabel =>
         _txs is null ? ""
-        : HasActiveFilter ? $"Showing {_filtered.Count} of {_txs.Count}"
-        : $"{_txs.Count} transaction{(_txs.Count == 1 ? "" : "s")}";
+        : (HasActiveFilter ? $"Showing {_filtered.Count} of {_txs.Count}"
+            : $"{_txs.Count} transaction{(_txs.Count == 1 ? "" : "s")}")
+          + (_truncated ? " (newest only, older ones not loaded)" : "");
 
     // Typed amount is in the display unit; convert to chain BLZ for comparison.
     private decimal ToBlz(decimal displayValue) => _amtUnit == "mBLZ" ? displayValue / 1000m : displayValue;
@@ -409,6 +414,13 @@
     // Cumulative wallet balance right after this tx (chronological running ledger).
     private decimal BalanceAfter(Transaction tx) => _runningBalance.TryGetValue(tx, out var b) ? b : 0m;
 
+    // True when the wallet has more rows than the page loads (TransactionHistory.MaxRows): the
+    // page says so, shows no running balance, and the export carries the same note.
+    private bool _truncated;
+    private static string TruncatedNote =>
+        $"Only the newest {TransactionHistory.MaxRows:N0} transactions are loaded; this wallet has older ones that are not shown or exported. " +
+        "The running balance is left out because it cannot be worked out without them.";
+
     // Wrap the part of `text` matching the active search in a .search-hl span so you
     // can see why a row matched. Each text part is HTML-encoded (labels are
     // user-defined) before building the MarkupString, so it's injection-safe.
@@ -460,7 +472,7 @@
         "label"   => LabelFor(tx.Address),
         "amount"  => ToDisplayUnit(tx.Amount),
         "fee"     => ToDisplayUnit(tx.Fee),
-        "balance" => ToDisplayUnit(BalanceAfter(tx)),
+        "balance" => _truncated ? (object)"" : ToDisplayUnit(BalanceAfter(tx)),
         "conf"    => tx.Confirmations,
         "block"   => tx.BlockHeight,
         "status"  => tx.Confirmations >= _confThreshold ? "Confirmed" : "Pending",
@@ -477,7 +489,9 @@
         var rows = _filtered
             .Select(tx => (IReadOnlyList<object>)cols.Select(c => CellValue(tx, c.Key)).ToList())
             .ToList();
-        return new ExportTable($"Blazecoin Transactions — {_filtered.Count} rows", headers, rows);
+        var title = $"Blazecoin Transactions — {_filtered.Count} rows";
+        if (_truncated) title += $" (INCOMPLETE: only the newest {TransactionHistory.MaxRows:N0} transactions of this wallet were loaded; no running balance)";
+        return new ExportTable(title, headers, rows);
     }
 
     private async Task ExportAsync(string format)
@@ -593,21 +607,18 @@
         {
             // Full history, paged. Pages are overlapping recency windows, so sort
             // the combined list newest-first for display.
-            var all = await RpcService.ListAllTransactionsAsync();
-            _txs = (all ?? new List<Transaction>())
-                .OrderByDescending(t => t.Time)
-                .ToList();
+            // One row more than the page's cap is asked for, so a history that was cut is KNOWN
+            // to be cut (TransactionHistory; bug-bounty report 2026-11-30).
+            var history = TransactionHistory.From(
+                await RpcService.ListAllTransactionsAsync(maxTotal: TransactionHistory.FetchLimit));
+            _txs = history.Rows.ToList();
+            _truncated = history.Truncated;
 
             // Running balance: cumulative net (amount + fee) in chronological order
             // (oldest first). Stored per-tx so each row shows the balance right
-            // after that tx, regardless of the current sort/filter.
-            _runningBalance = new Dictionary<Transaction, decimal>(_txs.Count);
-            decimal bal = 0m;
-            for (int i = _txs.Count - 1; i >= 0; i--)   // _txs is newest-first → iterate oldest-first
-            {
-                bal += _txs[i].Amount + _txs[i].Fee;
-                _runningBalance[_txs[i]] = bal;
-            }
+            // after that tx, regardless of the current sort/filter. None for a cut
+            // history: it would start from zero at a row that is not the first.
+            _runningBalance = history.RunningBalances();
 
             ApplyFilters();
         }

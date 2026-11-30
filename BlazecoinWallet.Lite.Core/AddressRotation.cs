@@ -90,7 +90,11 @@ internal sealed class AddressRotation
     /// <summary>The NEXT change address to pay change to (internal chain, index =
     /// <see cref="ChangeCount"/>). The wallet only advances after a change output is actually
     /// created (see <see cref="AdvanceChangeAsync"/>), so the chain has no gaps.</summary>
-    public string NextChangeAddress(LiteHdWallet wallet) => wallet.GetChangeAddress(_changeCount);
+    /// <remarks>At the scan's ceiling the LAST address inside it is paid again (bug-bounty report
+    /// 2026-11-30): an address past the ceiling is one no unlock loads and no restore scans, so
+    /// change paid there dropped out of the balance at the next restart. Reusing one address costs
+    /// some privacy; it loses nothing.</remarks>
+    public string NextChangeAddress(LiteHdWallet wallet) => wallet.GetChangeAddress(Math.Min(_changeCount, MaxScanIndex - 1));
 
     /// <summary>Every change address the wallet has USED (internal chain 0..ChangeCount-1) —
     /// their coins are spendable and their keys must be resolvable.</summary>
@@ -101,8 +105,12 @@ internal sealed class AddressRotation
         => Enumerable.Range(0, _changeCount).Select(i => wallet.GetChangeAddress(i));
 
     /// <summary>Move to a fresh change address after one was paid change.</summary>
+    /// <remarks>Stops at the ceiling <see cref="LoadAsync"/> and the restore scan hold (bug-bounty
+    /// report 2026-11-30): the count used to go past it here and be cut back on the next unlock,
+    /// so the two sides disagreed about which change addresses the wallet owns.</remarks>
     public async Task AdvanceChangeAsync()
     {
+        if (_changeCount >= MaxScanIndex) return;
         _changeCount++;
         await _state.SetChangeAddressCountAsync(_changeCount);
     }

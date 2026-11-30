@@ -68,7 +68,16 @@
         <div class="lite-address" style="text-align:left">
             <div class="lite-sub">Sending@(_sendMax ? " (entire balance)" : "")</div>
             <div class="lite-balance" style="font-size:1.6rem">@AmountText(_reviewSats) <small>@_sym</small></div>
-            @if (_sendMax)
+            @if (_sendMax && _maxSend.LeftBehind > 0)
+            {
+                @* More coins than one transaction can carry (bug-bounty report 2026-11-30): say what
+                   goes now and what stays, instead of promising an empty wallet. *@
+                <div class="lite-sub" style="margin-top:4px">
+                    Your wallet holds more coins than one transaction can carry, so this sends the largest ones.
+                    <strong>@AmountText(_maxSend.LeftBehind) @_sym stays in your wallet</strong> — use Send Max again for the rest once this is confirmed.
+                </div>
+            }
+            else if (_sendMax)
             {
                 <div class="lite-sub" style="margin-top:4px">Empties your wallet — the exact amount is confirmed on-chain at send.</div>
             }
@@ -101,6 +110,7 @@
     private string _destination = string.Empty;
     private string _amountText = string.Empty;
     private long _spendable;
+    private LiteMaxSend _maxSend = new(0, 0);   // what Send Max can move in one transaction, and what stays
     private long _reviewSats;
     private bool _reviewing;
     private bool _sendMax;
@@ -122,11 +132,18 @@
         if (!string.IsNullOrEmpty(addr)) _destination = addr;
     }
 
-    /// <summary>Toggle "send everything": fills the field with the current spendable balance.</summary>
+    /// <summary>Toggle "send everything": fills the field with what one transaction can send
+    /// (the whole spendable balance, unless the wallet holds more coins than one can carry).</summary>
     private void ToggleMax()
     {
         _sendMax = !_sendMax;
-        _amountText = _sendMax ? AmountText(_spendable) : string.Empty;
+        _amountText = _sendMax ? AmountText(_maxSend.Sendable) : string.Empty;
+    }
+
+    private async Task ReadBalanceAsync()
+    {
+        _spendable = await Wallet.GetSpendableAsync();
+        _maxSend = await Wallet.GetMaxSendAsync();
     }
 
     // ── §7.1 Stopped gate ─────────────────────────────────────────────────────────────
@@ -146,7 +163,7 @@
             Nav.NavigateTo("setup");
             return;
         }
-        _spendable = await Wallet.GetSpendableAsync();
+        await ReadBalanceAsync();
     }
 
     private async Task ScanAsync()
@@ -220,9 +237,18 @@
 
             // A max send sweeps everything (the service computes the exact verified total);
             // a fixed send pays the reviewed amount.
+            // The max send names the amount that was reviewed: if the wallet can spend a different
+            // amount now (a payment arrived, a coin matured), nothing is sent and the review shows
+            // the new figure for a second look (bug-bounty report 2026-11-30).
             var result = _sendMax
-                ? await Wallet.SendMaxAsync(_destination.Trim())
+                ? await Wallet.SendMaxAsync(_destination.Trim(), reviewedSatoshis: _reviewSats)
                 : await Wallet.SendAsync(_destination.Trim(), _reviewSats);
+            if (result.SpendableNow is long now)
+            {
+                await ReadBalanceAsync();   // what stays behind may have changed too
+                _reviewSats = now;          // the amount the send itself just proved
+                _amountText = AmountText(now);
+            }
             if (result.Success)
             {
                 _sentTxId = result.TxId;
@@ -232,7 +258,7 @@
                 _amountText = string.Empty;
                 _sendMax = false;
                 _reviewing = false;
-                _spendable = await Wallet.GetSpendableAsync();
+                await ReadBalanceAsync();
             }
             else
             {

@@ -76,6 +76,32 @@ public class ForgetWalletTests
         Assert.NotNull(dir);
         var source = File.ReadAllText(Path.Combine(dir!.FullName, "BlazecoinWallet.Web.Wasm", "VaultGate.razor"));
 
-        Assert.Matches(@"private async Task ForgetAsync\(\)\s*\{[^}]*Wallet\.ForgetDeviceWalletAsync\(Pin\)", source);
+        Assert.Matches(@"private async Task ForgetAsync\(\)\s*\{[^}]*Wallet\.ForgetDeviceWalletAsync\(Pin, Attempts\)", source);
+    }
+
+    [Fact]
+    public async Task Forgetting_a_wallet_clears_the_guessing_count_that_guarded_it()
+    {
+        // Bug-bounty report 2026-11-30: two waits had been earned (the second, 1 minute, still
+        // running) when the wallet was forgotten. The next wallet began inside that minute, and
+        // its first five misses earned 5 minutes, not 30 seconds.
+        var now = new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc);
+        var stored = new InMemoryAttemptLimiterState();
+        var attempts = new AttemptLimiter(stored) { Clock = () => now };
+        for (var i = 0; i < AttemptLimiter.MaxMisses; i++) attempts.Miss();
+        now += AttemptLimiter.Lockout;
+        for (var i = 0; i < AttemptLimiter.MaxMisses; i++) attempts.Miss();
+        Assert.Equal(TimeSpan.FromMinutes(1), attempts.Wait);
+        var service = new LiteWalletService(new Vault(), new NoChain());
+        await service.UnlockAsync();
+
+        await service.ForgetDeviceWalletAsync(new InMemoryPinLock(), attempts);
+
+        Assert.Equal(AttemptState.None, stored.Load());
+        var next = new AttemptLimiter(stored) { Clock = () => now };               // the next wallet on this device
+        Assert.Null(next.Wait);                                                     // was the rest of the minute
+        for (var i = 1; i < AttemptLimiter.MaxMisses; i++) Assert.False(next.Miss());
+        Assert.True(next.Miss());
+        Assert.Equal(AttemptLimiter.Lockout, next.Wait);                            // was 5 minutes
     }
 }

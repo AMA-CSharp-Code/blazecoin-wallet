@@ -3,6 +3,7 @@
 @inject BrowserIdleLock IdleLock
 @inject LiteWalletService Wallet
 @inject IPinLock Pin
+@inject AttemptLimiter Attempts
 @inject NavigationManager Nav
 @implements IDisposable
 
@@ -190,7 +191,9 @@ else
     {
         // The wallet, its saved state AND its app-lock PIN: a PIN left behind locks the setup page
         // that Forget is about to open, with no way past it (bug-bounty report 2026-11-06).
-        await Wallet.ForgetDeviceWalletAsync(Pin);
+        // ... and the guessing count that guarded both (bug-bounty report 2026-11-30): the next
+        // wallet must not start inside this one's wait.
+        await Wallet.ForgetDeviceWalletAsync(Pin, Attempts);
         await Vault.ClearAsync();
         await EvaluateAsync();
         Nav.NavigateTo("setup");

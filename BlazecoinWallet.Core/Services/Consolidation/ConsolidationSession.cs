@@ -148,7 +148,7 @@ public sealed class ConsolidationSession
             Picture = CoinPicture.Of(coins);
 
             // Before an address is minted: is there anything to merge at all?
-            if (feeRateSatPerKb < 0) { Problem = "The fee rate cannot be negative."; return; }
+            if (Quantum.QuantumSweepPlanner.FeeRateProblem(feeRateSatPerKb) is { } badRate) { Problem = badRate; return; }
             if (maxCoinSatoshis is <= 0) { Problem = "The coin size limit must be more than zero."; return; }
             var inPlay = ConsolidationPlanner.Select(coins, feeRateSatPerKb, maxCoinSatoshis).Coins.Count;
             if (inPlay < 2)

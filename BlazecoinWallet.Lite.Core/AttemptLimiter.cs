@@ -37,6 +37,18 @@ public sealed class InMemoryAttemptLimiterState : IAttemptLimiterState
 /// (bug-bounty report 2026-11-18: a flat 30 s wait held only in memory let a 4-digit PIN be tried
 /// through in under 17 hours, less with restarts). With the schedule, the whole 4-digit space
 /// takes about 83 days of unattended trying. A right answer clears everything.</para>
+/// <para><b>What this is not</b> (stated after a bug-bounty report, 2026-11-30): a defence against
+/// someone who can read or change this app's storage. The count is a plain entry, and deleting it
+/// starts the count again. That is left as it is on purpose, because nothing kept on the device
+/// can do better: the PIN's salt and hash sit in the same storage, so whoever can delete the
+/// count can copy those and try all 10,000 four-digit PINs away from the app in seconds, with no
+/// limiter in the way; and whoever can delete the count can delete a seal or a "there was a
+/// count" marker beside it. A key derived from the wallet cannot seal it either, since the count
+/// has to be read while the wallet is still locked. The limit bounds guessing THROUGH THE APP'S
+/// OWN SCREEN: a person holding an unlocked phone, or sitting at an open browser tab. Against
+/// access to the storage itself, the protection is the device's own (a locked phone, the
+/// platform keystore, a separate OS account), and on the web the wallet password, which
+/// encrypts the seed with a slow key derivation and is what a PIN never was.</para>
 /// </summary>
 public sealed class AttemptLimiter
 {

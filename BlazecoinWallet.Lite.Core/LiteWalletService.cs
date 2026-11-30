@@ -12,6 +12,11 @@ namespace BlazecoinWallet.Lite;
 /// say it is not confirmed yet instead of reading as delivered.</param>
 public sealed record LiteSendResult(bool Success, string? TxId, string? Error, string Via = "gateway", bool Unconfirmed = false)
 {
+    /// <summary>Set when a "send everything" was NOT sent because what the wallet can spend is no
+    /// longer the amount the user reviewed: the amount it is now, for the review screen to show
+    /// before asking again (bug-bounty report 2026-11-30).</summary>
+    public long? SpendableNow { get; init; }
+
     /// <summary>What a receipt adds when <see cref="Unconfirmed"/> — one wording for every page.</summary>
     public const string UnconfirmedNote =
         "Only one gateway answered, and no second source could confirm it passed the transaction on. " +
@@ -487,10 +492,14 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// "forgot PIN" path, because until now a PIN could not outlive its wallet — and the next
     /// wallet inherited the last one's saved state.
     /// </summary>
-    public async Task ForgetDeviceWalletAsync(IPinLock? pin)
+    /// <param name="attempts">The guessing count that guarded that PIN and that wallet's phrase. It
+    /// is saved state too, and it was the part left behind (bug-bounty report 2026-11-30): the next
+    /// wallet made on the device started inside the last one's wait, and further up its ladder.</param>
+    public async Task ForgetDeviceWalletAsync(IPinLock? pin, AttemptLimiter? attempts = null)
     {
         await ResetAsync();
         pin?.Clear();
+        attempts?.Reset();
     }
 
     /// <summary>Reveals the next fresh receive address (rotation). See
@@ -768,10 +777,28 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// send at signing). Stops once <paramref name="needSatoshis"/> is covered (null = take
     /// everything) or <paramref name="maxCoins"/> are picked.
     /// </summary>
+    /// <remarks>The pick is also held to what ONE transaction can carry (<see cref="LiteTxSize"/>):
+    /// at most 26 post-quantum coins, fewer when legacy coins share the room.</remarks>
     private async Task<SpendableCoins> SelectProvenCoinsAsync(long? needSatoshis, Func<LiteOwnedUtxo, bool>? filter,
         int maxCoins, CancellationToken ct) =>
         await _readPath.ProveSpendableAsync(
-            (await GetAllUtxosAsync(ct)).Where(u => filter == null || filter(u)), needSatoshis, maxCoins, ct);
+            (await GetAllUtxosAsync(ct)).Where(u => filter == null || filter(u)), needSatoshis, maxCoins, ct,
+            LiteTxSize.InputBudget);
+
+    /// <summary>
+    /// What "send everything" can move in one transaction right now, and what would stay for the
+    /// next send (bug-bounty report 2026-11-30). For a wallet whose coins all fit one transaction
+    /// this is the spendable balance and nothing left. Read from the same coins as
+    /// <see cref="GetSpendableAsync"/>; the send itself re-checks against the coins it signs.
+    /// </summary>
+    public async Task<LiteMaxSend> GetMaxSendAsync(CancellationToken ct = default)
+        => LiteTxSize.Fit((await GetSpendableUtxosAsync(ct)).Select(u => (u.Address, u.Utxo.Amount)));
+
+    /// <summary>The amount asked for is in the wallet, but not in coins one transaction can carry.</summary>
+    private static string TooManyCoinsMessage(SpendableCoins pick, long requested) =>
+        $"Sending {AmountText(requested)} BLZ would need more coins than one transaction can carry " +
+        $"(at most {Pq.PqScript.MaxPqInputsPerStandardTx} post-quantum coins). " +
+        $"The most you can send in one transaction right now is {AmountText(pick.Total)} BLZ: send that, then send the rest.";
 
     /// <summary>
     /// Send a specific amount: select mature coins (largest-first) to cover it, sign
@@ -784,7 +811,10 @@ public sealed class LiteWalletService : IWalletUtxoSource
         // proven on the chain are picked (see SelectProvenCoinsAsync).
         var pick = await SelectProvenCoinsAsync(amountSatoshis, filter: null, int.MaxValue, ct);
         if (pick.Total < amountSatoshis)
-            return new LiteSendResult(false, null, ShortfallMessage(pick, amountSatoshis));
+            return new LiteSendResult(false, null,
+                pick.Total + pick.NoRoomSatoshis >= amountSatoshis
+                    ? TooManyCoinsMessage(pick, amountSatoshis)       // the coins are there; they do not fit one transaction
+                    : ShortfallMessage(pick, amountSatoshis));
         var inputs = pick.Spendable.Select(ToInput).ToList();
 
         if (PqSpendGate(destinationAddress, inputs) is string refused)
@@ -890,15 +920,28 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// <summary>
     /// Send the ENTIRE spendable balance to one address (no change output). Because the
     /// chain is zero-fee the whole verified input total lands at the destination. The exact
-    /// amount is only known after chain-verification, so max always sweeps every mature coin.
+    /// amount is only known after chain-verification, so max always sweeps every mature coin
+    /// that ONE transaction can carry (<see cref="GetMaxSendAsync"/>): a wallet with more coins
+    /// than that sends the largest and keeps the rest for the next send, where it used to fail
+    /// outright (bug-bounty report 2026-11-30).
     /// </summary>
-    public async Task<LiteSendResult> SendMaxAsync(string destinationAddress, CancellationToken ct = default)
+    /// <param name="reviewedSatoshis">The amount the user was shown and approved. When given, the
+    /// sweep goes ahead only if the coins picked at this moment add up to exactly that; otherwise
+    /// nothing is sent and the result carries the new amount (<see cref="LiteSendResult.SpendableNow"/>).
+    /// A payment that arrived after the review used to be swept out with the rest, so more moved
+    /// than the figure approved (bug-bounty report 2026-11-30). The check is on the very coins about
+    /// to be signed, so there is no gap between it and the send.</param>
+    public async Task<LiteSendResult> SendMaxAsync(string destinationAddress, CancellationToken ct = default, long? reviewedSatoshis = null)
     {
         if (NotAnAddress(destinationAddress) is string notAnAddress) return new LiteSendResult(false, null, notAnAddress);
         var pick = await SelectProvenCoinsAsync(needSatoshis: null, filter: null, int.MaxValue, ct);
         if (pick.Spendable.Count == 0)
             return new LiteSendResult(false, null,
                 pick.UnverifiedSatoshis > 0 ? NothingProvenMessage(pick) : "There are no spendable coins to send.");
+        if (reviewedSatoshis is long reviewed && pick.Total != reviewed)
+            return new LiteSendResult(false, null,
+                $"Your spendable balance changed since you reviewed this payment: it was {AmountText(reviewed)} BLZ and is now {AmountText(pick.Total)} BLZ. Nothing was sent. Check the new amount and confirm again.")
+            { SpendableNow = pick.Total };
 
         var inputs = pick.Spendable.Select(ToInput).ToList();
         if (PqSpendGate(destinationAddress, inputs) is string refused)

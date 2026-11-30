@@ -171,6 +171,38 @@ public class LiteWalletServiceTests
     }
 
     [Fact]
+    public async Task Send_max_sends_nothing_when_the_balance_is_no_longer_the_amount_reviewed()
+    {
+        // Bug-bounty report 2026-11-30: the review showed 10 BLZ, a 5 BLZ payment arrived before
+        // Confirm, and 15 BLZ went out. The send now names the reviewed amount; a different total
+        // sends nothing and reports the new one, and confirming THAT amount goes through.
+        var (service, gateway, _) = Build();
+        await service.RestoreWalletAsync(TestMnemonic);
+        var dest = LiteHdWallet.Restore(TestMnemonic).GetReceiveAddress(5);
+        gateway.UtxosJson = "[" + UtxoJson(new string('a', 64), 0, 10_000_000, confs: 5) + "]";
+        var reviewed = await service.GetSpendableAsync();
+        Assert.Equal(10_000_000, reviewed);
+
+        gateway.UtxosJson = "[" + string.Join(",",
+            UtxoJson(new string('a', 64), 0, 10_000_000, confs: 5),
+            UtxoJson(new string('b', 64), 1, 5_000_000, confs: 5)) + "]";         // arrives after the review
+
+        var refused = await service.SendMaxAsync(dest, reviewedSatoshis: reviewed);
+
+        Assert.False(refused.Success);
+        Assert.Equal(15_000_000, refused.SpendableNow);
+        Assert.Contains("Nothing was sent", refused.Error);
+        Assert.Null(gateway.CapturedBroadcastHex);                                  // was a 15 BLZ transaction
+
+        var sent = await service.SendMaxAsync(dest, reviewedSatoshis: refused.SpendableNow);
+
+        Assert.True(sent.Success, sent.Error);
+        Assert.Null(sent.SpendableNow);
+        var tx = Transaction.Parse(gateway.CapturedBroadcastHex, BlazecoinNetwork.Instance);
+        Assert.Equal(15_000_000, Assert.Single(tx.Outputs).Value.Satoshi);
+    }
+
+    [Fact]
     public async Task History_nets_a_send_to_the_amount_actually_sent_not_the_inputs_consumed()
     {
         // A send's change lands on an INTERNAL-chain address. History must read the owned set

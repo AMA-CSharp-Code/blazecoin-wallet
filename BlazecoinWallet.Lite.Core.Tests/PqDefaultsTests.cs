@@ -367,4 +367,101 @@ public class PqDefaultsTests
         Assert.Equal(1, r.RemainingLegacyCoins);
         Assert.Equal(40_000_000, (await svc.GetBalanceBreakdownAsync()).SpendableLegacy);   // not marked spent
     }
+
+    // ════════════════════════════════════════════════ more coins than one transaction carries
+    // Bug-bounty report 2026-11-30: coins were picked with no thought for the 26 post-quantum
+    // inputs a standard transaction can carry, so the builder refused the pick. A wallet with 27
+    // or more BQ… coins could never Send Max; an amount that needed the 27th coin failed too.
+
+    /// <summary><paramref name="count"/> BQ… coins on the wallet's first post-quantum address, worth 1, 2, 3… million satoshis.</summary>
+    private static async Task<PqKey> GivePqCoinsAsync(AddressReader reader, InMemoryWalletStateStore state, int count, Func<int, long>? satoshis = null)
+    {
+        var pq0 = W.GetPqKey(0);
+        await state.SetPqAddressCountAsync(1);
+        reader.Utxos[pq0.Address()] = Enumerable.Range(0, count)
+            .Select(i => Coin('c', i, satoshis?.Invoke(i) ?? (i + 1) * 1_000_000L, Hex(pq0.ScriptPubKey))).ToList();
+        return pq0;
+    }
+
+    [Fact]
+    public async Task Send_max_with_more_BQ_coins_than_fit_sends_the_largest_26_and_the_rest_next_time()
+    {
+        var (svc, reader, relay, state) = Build(activation: 100);
+        await GivePqCoinsAsync(reader, state, count: 30);
+        await svc.UnlockAsync();
+        long largest26 = Enumerable.Range(5, 26).Sum(i => i * 1_000_000L);         // 5..30 million
+        long smallest4 = 1_000_000L + 2_000_000L + 3_000_000L + 4_000_000L;
+
+        var max = await svc.GetMaxSendAsync();
+        Assert.Equal(new LiteMaxSend(largest26, smallest4), max);                   // what the review shows before anything is signed
+        Assert.Equal(largest26 + smallest4, await svc.GetSpendableAsync());
+
+        var first = await svc.SendMaxAsync(W.GetReceiveAddress(5), reviewedSatoshis: max.Sendable);
+
+        Assert.True(first.Success, first.Error);                                    // was: "A transaction can carry at most 26 post-quantum inputs"
+        var tx = Transaction.Parse(Assert.Single(relay.Sent), Net);
+        Assert.Equal(PqScript.MaxPqInputsPerStandardTx, tx.Inputs.Count);
+        Assert.Equal(largest26, Assert.Single(tx.Outputs).Value.Satoshi);
+        Assert.True(tx.GetSerializedSize() <= PqScript.MaxStandardTxBytes);
+        Assert.DoesNotContain(tx.Inputs, i => i.PrevOut.N < 4);                     // the four smallest wait
+
+        var second = await svc.SendMaxAsync(W.GetReceiveAddress(5));                // the same button again takes the rest
+
+        Assert.True(second.Success, second.Error);
+        var rest = Transaction.Parse(relay.Sent[1], Net);
+        Assert.Equal(4, rest.Inputs.Count);
+        Assert.Equal(smallest4, Assert.Single(rest.Outputs).Value.Satoshi);
+    }
+
+    [Fact]
+    public async Task An_amount_that_needs_a_27th_BQ_coin_is_refused_with_the_most_one_transaction_can_send()
+    {
+        var (svc, reader, relay, state) = Build(activation: 100);
+        await GivePqCoinsAsync(reader, state, count: 30, satoshis: _ => 1_000_000L);
+        await svc.UnlockAsync();
+
+        var tooMany = await svc.SendAsync(W.GetReceiveAddress(5), 27_000_000);
+
+        Assert.False(tooMany.Success);
+        Assert.Contains("more coins than one transaction can carry", tooMany.Error);
+        Assert.Contains("0.26", tooMany.Error);                                     // the most that can go: 26 coins
+        Assert.DoesNotContain("Insufficient", tooMany.Error);                       // the money is there
+        Assert.Empty(relay.Sent);
+
+        var fits = await svc.SendAsync(W.GetReceiveAddress(5), 26_000_000);
+
+        Assert.True(fits.Success, fits.Error);
+        Assert.Equal(26, Transaction.Parse(Assert.Single(relay.Sent), Net).Inputs.Count);
+    }
+
+    [Fact]
+    public async Task Legacy_coins_share_the_room_and_the_transaction_stays_standard()
+    {
+        var (svc, reader, relay, state) = Build(activation: 100);
+        await GivePqCoinsAsync(reader, state, count: 26, satoshis: _ => 2_000_000L);
+        reader.Utxos[W.GetReceiveAddress(0)] = Enumerable.Range(0, 10).Select(i => Coin('d', i, 1_000_000)).ToList();
+        await svc.UnlockAsync();
+
+        var max = await svc.GetMaxSendAsync();
+        var r = await svc.SendMaxAsync(W.GetReceiveAddress(5), reviewedSatoshis: max.Sendable);
+
+        Assert.True(r.Success, r.Error);
+        var tx = Transaction.Parse(Assert.Single(relay.Sent), Net);
+        Assert.Equal(26 + 4, tx.Inputs.Count);                                      // 26 x 3,782 bytes leave room for four legacy inputs
+        Assert.True(tx.GetSerializedSize() <= PqScript.MaxStandardTxBytes);
+        Assert.Equal(new LiteMaxSend(52_000_000 + 4_000_000, 6_000_000), max);
+    }
+
+    [Fact]
+    public void The_room_in_one_transaction_is_26_post_quantum_inputs_or_664_legacy_ones()
+    {
+        var pq = W.GetPqKey(0).Address();
+        var legacy = W.GetReceiveAddress(0);
+
+        Assert.Equal(new LiteMaxSend(26, 1), LiteTxSize.Fit(Enumerable.Repeat((pq, 1L), 27)));
+        Assert.Equal(new LiteMaxSend(664, 36), LiteTxSize.Fit(Enumerable.Repeat((legacy, 1L), 700)));
+        Assert.Equal(new LiteMaxSend(3, 0), LiteTxSize.Fit([(pq, 1L), (legacy, 1L), (pq, 1L)]));   // an ordinary wallet: everything goes
+        Assert.True(26 * LiteTxSize.PostQuantumInput <= LiteTxSize.InputBudget);
+        Assert.True(27 * LiteTxSize.PostQuantumInput > LiteTxSize.InputBudget);
+    }
 }

@@ -70,7 +70,21 @@ public static class QuantumSweepPlanner
             : EstimateBytes(inputs);
 
     /// <summary>Fee for a tx of <paramref name="bytes"/> at <paramref name="satPerKb"/>, rounded UP to the satoshi.</summary>
-    public static long FeeFor(int bytes, long satPerKb) => (bytes * satPerKb + 999) / 1000;
+    /// <remarks>Checked: the product used to wrap silently on a very large rate and come out
+    /// negative, and a negative fee made a plan whose output was larger than its inputs
+    /// (bug-bounty report 2026-11-30). A planner refuses such a rate before it gets here
+    /// (<see cref="MaxFeeRateSatPerKb"/>); this is the second line.</remarks>
+    public static long FeeFor(int bytes, long satPerKb) => checked((bytes * satPerKb + 999) / 1000);
+
+    /// <summary>The highest fee rate a plan takes: 1 BLZ per kB, a thousand times the default.
+    /// Nothing sensible is above it, and below it no fee can overflow.</summary>
+    public const long MaxFeeRateSatPerKb = 100_000_000;
+
+    /// <summary>What is wrong with a typed fee rate, or null. One rule for both planners.</summary>
+    public static string? FeeRateProblem(long feeRateSatPerKb) =>
+        feeRateSatPerKb < 0 ? "The fee rate cannot be negative."
+        : feeRateSatPerKb > MaxFeeRateSatPerKb ? $"The fee rate cannot be more than {MaxFeeRateSatPerKb:N0} satoshis per kB (1 BLZ per kB)."
+        : null;
 
     /// <summary>Classifies a destination, or null when it is neither a legacy nor a BQ… address.</summary>
     public static SweepDestinationKind? KindOf(string? destination) =>
@@ -94,7 +108,7 @@ public static class QuantumSweepPlanner
         if (PayableAddress.Problem(destination, "destination") is { } notPayable) return SweepPlanResult.Fail(notPayable);
         var kind = KindOf(destination);
         if (kind is null) return SweepPlanResult.Fail("The destination cannot be paid.");   // not reached: a payable address has a kind
-        if (feeRateSatPerKb < 0) return SweepPlanResult.Fail("The fee rate cannot be negative.");
+        if (FeeRateProblem(feeRateSatPerKb) is { } badRate) return SweepPlanResult.Fail(badRate);
         if (maxInputsPerTx < 1) return SweepPlanResult.Fail("At least one input per transaction is needed.");
         // The size model prices legacy inputs; a PQ input is ~3,782 vbytes and is already safe.
         if (outputs.Any(o => BitcoinProtocol.IsPostQuantumAddress(o.Address)))
@@ -118,6 +132,8 @@ public static class QuantumSweepPlanner
             var fee = FeeFor(bytes, feeRateSatPerKb);
             var total = inputs.Sum(i => i.Satoshis);
             var output = total - fee;
+            // Never a plan that pays out more than it takes in, whatever the arithmetic above did.
+            if (fee < 0 || output > total) return SweepPlanResult.Fail("The fee could not be worked out for that fee rate.");
             // The sweep's one output, against the limit for the destination's kind (BQ… is 11,475).
             var floor = DustPolicy.FloorFor(destination.Trim(), dustThresholdSatoshis);
             if (output < floor)

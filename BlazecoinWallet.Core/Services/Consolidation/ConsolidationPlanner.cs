@@ -36,8 +36,20 @@ public static class ConsolidationPlanner
         kind == SweepDestinationKind.PostQuantum ? TransactionSizes.PostQuantumOutput : TransactionSizes.LegacyOutput;
 
     /// <summary>The "only coins smaller than" box, typed in BLZ, as the satoshi ceiling the planner takes.</summary>
-    public static long? CeilingFromBlz(decimal? blz) =>
-        blz is { } v ? (long)decimal.Round(v * 100_000_000m, 0, MidpointRounding.AwayFromZero) : null;
+    /// <remarks>A ceiling too large to count in satoshis is above every coin there can be, so it is
+    /// no ceiling at all (null); the conversion used to overflow on it and the exception took the
+    /// page down (bug-bounty report 2026-11-30: 99999999999 typed in the box). Below zero is zero.</remarks>
+    public static long? CeilingFromBlz(decimal? blz)
+    {
+        if (blz is not { } v) return null;
+        if (v > MaxCeilingBlz) return null;
+        if (v <= 0m) return 0;
+        return (long)decimal.Round(v * 100_000_000m, 0, MidpointRounding.AwayFromZero);
+    }
+
+    /// <summary>The largest whole-BLZ ceiling whose satoshi count still fits a long (long.MaxValue is
+    /// 92,233,720,368.54775807 BLZ), about a hundred times the coin's whole supply.</summary>
+    public const decimal MaxCeilingBlz = 92_233_720_368m;
 
     /// <summary>The coins a consolidation would touch, and why the others are left.</summary>
     public sealed record Candidates(
@@ -63,7 +75,7 @@ public static class ConsolidationPlanner
         {
             if (o.Confirmations < minConfirmations) { unconfirmed++; continue; }
             if (maxCoinSatoshis is { } ceiling && o.Satoshis > ceiling) { above++; continue; }
-            if (o.Satoshis <= QuantumSweepPlanner.FeeFor(InputBytes(o), Math.Max(0, feeRateSatPerKb))) { notWorth++; continue; }
+            if (o.Satoshis <= QuantumSweepPlanner.FeeFor(InputBytes(o), Math.Clamp(feeRateSatPerKb, 0, QuantumSweepPlanner.MaxFeeRateSatPerKb))) { notWorth++; continue; }
             coins.Add(o);
         }
         var ordered = coins
@@ -86,7 +98,7 @@ public static class ConsolidationPlanner
         if (PayableAddress.Problem(destination, "destination") is { } notPayable) return SweepPlanResult.Fail(notPayable);
         var kind = QuantumSweepPlanner.KindOf(destination);
         if (kind is null) return SweepPlanResult.Fail("The destination cannot be paid.");
-        if (feeRateSatPerKb < 0) return SweepPlanResult.Fail("The fee rate cannot be negative.");
+        if (QuantumSweepPlanner.FeeRateProblem(feeRateSatPerKb) is { } badRate) return SweepPlanResult.Fail(badRate);
         if (maxCoinSatoshis is <= 0) return SweepPlanResult.Fail("The coin size limit must be more than zero.");
         destination = destination.Trim();
 
@@ -116,6 +128,7 @@ public static class ConsolidationPlanner
             var fee = QuantumSweepPlanner.FeeFor(batch.Bytes, feeRateSatPerKb);
             var total = batch.Inputs.Sum(i => i.Satoshis);
             var output = total - fee;
+            if (fee < 0 || output > total) return SweepPlanResult.Fail("The fee could not be worked out for that fee rate.");
             if (output < floor)
             {
                 warnings.Add($"A batch of {batch.Inputs.Count:N0} coins worth {total:N0} sats would leave {output:N0} sats after the fee, below the {floor:N0} dust floor. Left alone.");

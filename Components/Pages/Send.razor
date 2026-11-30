@@ -910,6 +910,24 @@
         // with a plain explanation. (The send below names its wallet too, so it could not come
         // out of the wrong one even past this check.)
         if (ActiveWalletMoved(out var moved)) { _error = moved; _confirming = false; return; }
+        // A max send was reviewed as "wallet → 0" against the balance read at that moment. If the
+        // balance is different now (a payment arrived, a reward matured, another send went out),
+        // show the new figure and ask again instead of sending the old one (bug-bounty report
+        // 2026-11-30: coins that arrived after the review stayed behind).
+        if (_sendMax)
+        {
+            var spendableNow = (await RpcService.GetBalancesAsync())?.Mine?.Trusted ?? 0m;
+            if (ActiveWalletMoved(out var movedAtRecheck)) { _error = movedAtRecheck; _confirming = false; return; }
+            if (spendableNow != _amount)
+            {
+                if (spendableNow <= 0m) { _error = "No spendable balance to send."; _confirming = false; return; }
+                var was = _amount!.Value;
+                _amount = spendableNow;
+                _estimatedFee = await SendRpc.EstimateFeeAsync(RequestFor(spendableNow, subtractFee: true));
+                _error = $"Your spendable balance changed since you reviewed this payment: it was {AmountFormat.Format(was, _amtUnit, _amtDecimals)} and is now {AmountFormat.Format(spendableNow, _amtUnit, _amtDecimals)}. Nothing was sent. Check the new amount and confirm again.";
+                return;
+            }
+        }
         _sending = true;
         Ap.ManualSendInProgress = true;   // let the engine defer a live payout while we send
         try
