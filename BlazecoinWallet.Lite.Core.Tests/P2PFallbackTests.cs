@@ -149,16 +149,17 @@ public class P2PFallbackTests
     [Theory]
     [InlineData(true)]    // the lone gateway said "already known"
     [InlineData(false)]   // the lone gateway said "accepted"
-    public async Task A_lone_gateway_backed_by_a_network_node_is_a_plain_success(bool duplicate)
+    public async Task A_lone_gateway_is_unconfirmed_even_when_a_network_node_took_delivery(bool duplicate)
     {
         var (svc, data, p2p, dest) = await BuildAsync();
         data.BroadcastResult = duplicate ? AloneDuplicate : LiteBroadcastResult.Ok(new string('9', 64), uncorroborated: true);
 
-        var result = await svc.SendAsync(dest, 1_000_000);    // the fake node accepts
+        var result = await svc.SendAsync(dest, 1_000_000);    // the fake node "takes" it
 
         Assert.True(result.Success);
-        Assert.False(result.Unconfirmed);                      // a network node took it from us directly
-        Assert.Equal(1, p2p.Calls);
+        // Was False until 2026-12-03: delivery to a node is not acceptance by it (P2PDeliveryIsNotAcceptanceTests).
+        Assert.True(result.Unconfirmed);
+        Assert.Equal(1, p2p.Calls);                            // the push still happens: it is what delivers the transaction
     }
 
     [Fact]

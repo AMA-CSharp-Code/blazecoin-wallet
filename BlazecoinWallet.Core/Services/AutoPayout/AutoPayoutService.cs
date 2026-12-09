@@ -315,7 +315,12 @@ public sealed class AutoPayoutService : IAutoPayoutService
             if (string.IsNullOrWhiteSpace(Address)) { Reason = "Set a destination address."; Notify(); return; }
             // Only a legacy B… or a post-quantum BQ… address is ever paid (PayableAddress — one rule
             // for every send; this was a check of one prefix, blz1, until the audit of 2026-11-09).
-            if (PayableAddress.Problem(Address, "destination") is { } notPayable) { Reason = "Paused: " + notPayable; Notify(); return; }
+            // The destination is read ONCE here and that copy is what this tick checks, logs and pays
+            // (bug-bounty report 2026-12-03). The property is two-way bound to the page, and the loop
+            // below awaits each send, so an edit made while a split payout was going out used to be
+            // followed by the remaining batches, without this check.
+            var destination = Address.Trim();
+            if (PayableAddress.Problem(destination, "destination") is { } notPayable) { Reason = "Paused: " + notPayable; Notify(); return; }
             if (spendable <= thr) { Reason = $"Waiting: spendable {spendable:N4} not above threshold {thr:N4}."; Notify(); return; }
             var sinceLast = (DateTime.UtcNow - _lastPayoutUtc).TotalMinutes;
             if (fire && sinceLast < CooldownMin) { Reason = $"Cooldown: {(CooldownMin - sinceLast):N1} min left."; Notify(); return; }
@@ -359,7 +364,7 @@ public sealed class AutoPayoutService : IAutoPayoutService
 
             if (!Live)
             {
-                AddLog($"DRY RUN: would send {amt:N8} BLZ to {Address.Trim()}{lbl} as {batches.Count} tx [{string.Join(", ", batches.Select(b => b.ToString("N2")))}].");
+                AddLog($"DRY RUN: would send {amt:N8} BLZ to {destination}{lbl} as {batches.Count} tx [{string.Join(", ", batches.Select(b => b.ToString("N2")))}].");
                 Reason = $"Dry-run fired ({batches.Count} tx) — auto-payout stopped. Press Start to arm again.";
                 // A rehearsal sends nothing, so it uses up nothing: neither the day's cap nor the
                 // cooldown. It used to charge both and persist them (bug-bounty report 2026-11-06,
@@ -369,7 +374,7 @@ public sealed class AutoPayoutService : IAutoPayoutService
             else // LIVE — real broadcasts: per-batch commit, stop on the first failure.
             {
                 PayoutInFlight = true;
-                await SetInflightAsync($"{amt:N4} BLZ to {Address.Trim()} at {DateTime.Now:HH:mm:ss}");
+                await SetInflightAsync($"{amt:N4} BLZ to {destination} at {DateTime.Now:HH:mm:ss}");
                 int done = 0; decimal sentAmt = 0m;
                 var walletChanged = false;
                 string? changedTo = null;
@@ -386,7 +391,7 @@ public sealed class AutoPayoutService : IAutoPayoutService
                         // One path for every payout (audit 2026-11-09): the send that names its
                         // wallet. A wallet without post-quantum keys gets no change type (asking
                         // for "pq" there would fail the send) — but still by name.
-                        var txid = await _sender.SendAsync(new Send.SendRequest(Address.Trim(), b, false, changeKind) { Wallet = armed });
+                        var txid = await _sender.SendAsync(new Send.SendRequest(destination, b, false, changeKind) { Wallet = armed });
                         if (string.IsNullOrEmpty(txid)) { AddLog($"FAILED tx {done + 1}/{batches.Count} ({b:N4} BLZ): no txid returned — stopping."); break; }
                         done++; sentAmt += b;
                         _sentToday += b; _lastPayoutUtc = DateTime.UtcNow;
@@ -398,7 +403,7 @@ public sealed class AutoPayoutService : IAutoPayoutService
                 }
                 await SetInflightAsync(null);
                 PayoutInFlight = false;
-                if (done > 0 && !string.IsNullOrWhiteSpace(Label) && SavePayee != null) await SavePayee(Address.Trim(), Label.Trim());
+                if (done > 0 && !string.IsNullOrWhiteSpace(Label) && SavePayee != null) await SavePayee(destination, Label.Trim());
                 Reason = done == batches.Count
                     ? $"Payout complete — sent {sentAmt:N4} BLZ in {done} tx. Auto-payout stopped."
                     : $"Payout PARTIAL — sent {sentAmt:N4} BLZ in {done}/{batches.Count} tx, then stopped. Check the log.";

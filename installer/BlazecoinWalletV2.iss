@@ -28,7 +28,7 @@
   #define WebView2Bootstrapper "redist\MicrosoftEdgeWebView2Setup.exe"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.24"
+  #define AppVersion "2.0.25"
 #endif
 
 [Setup]

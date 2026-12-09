@@ -6,7 +6,9 @@ namespace BlazecoinWallet.Lite.Data;
 /// <summary>Seam for the P2P push so the send pipeline is testable without sockets.</summary>
 public interface IP2PBroadcaster
 {
-    /// <summary>Returns the endpoint that accepted delivery, or null when none was reachable.</summary>
+    /// <summary>Returns the endpoint the transaction was DELIVERED to, or null when none was reachable.
+    /// Delivered means the node read the bytes; it says nothing about whether the node accepted the
+    /// transaction (a node drops one it will not take without a word), so never build a receipt on it.</summary>
     Task<string?> TryBroadcastAsync(string rawTxHex, IEnumerable<string>? nodeEndpoints = null,
         TimeSpan? perNodeTimeout = null, CancellationToken ct = default);
 }
@@ -34,8 +36,8 @@ public sealed class P2PBroadcaster : IP2PBroadcaster
 
     /// <summary>
     /// Tries each endpoint in turn: TCP connect → version handshake → push the tx → ping/pong
-    /// (proves the node processed our queue before we hang up). Returns the endpoint that
-    /// accepted delivery, or null when every node was unreachable.
+    /// (proves the node read our queue before we hang up — not that it accepted the transaction).
+    /// Returns the endpoint it was delivered to, or null when every node was unreachable.
     /// </summary>
     public async Task<string?> TryBroadcastAsync(
         string rawTxHex,

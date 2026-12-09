@@ -128,4 +128,56 @@ public class HomeAndSetupPageTests : LiteUiTestBase
         cut.FindAll("button").First(b => b.TextContent.Contains("accept the risk")).Click();
         Assert.Equal(nav.BaseUri, nav.Uri);                   // wallet opened
     }
+
+    private static T SetupField<T>(Setup page, string name) =>
+        (T)typeof(Setup).GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(page)!;
+
+    [Fact]
+    public void Leaving_Setup_lets_go_of_the_new_phrase_and_the_quiz_answers()
+    {
+        // Bug-bounty report 2026-12-03: the page kept the new phrase and its words for as long as the
+        // object lived, with nothing to clear them.
+        var vault = new LoadedVault { Words = null };
+        Wire(vault, new FakeReader(), new FakeRelay());
+        var cut = RenderComponent<Setup>();
+        cut.FindAll("button").First(b => b.TextContent.Contains("Create")).Click();
+        cut.WaitForAssertion(() => Assert.Equal(12, cut.FindAll(".lite-word").Count));
+        cut.Find("input[type='checkbox']").Change(true);
+        cut.FindAll("button").First(b => b.TextContent.Contains("Continue")).Click();
+        cut.Find("input.lite-input").Change("answer");
+
+        var page = cut.Instance;
+        var words = SetupField<string[]>(page, "_words");           // the array the page was showing
+        Assert.Equal(12, words.Length);
+        Assert.Contains("answer", SetupField<Dictionary<int, string>>(page, "_quizAnswers").Values);
+
+        DisposeComponents();                                        // what navigating away does
+
+        Assert.Null(typeof(Setup).GetField("_freshMnemonic", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(page));
+        Assert.Empty(SetupField<string[]>(page, "_words"));
+        Assert.All(words, w => Assert.Null(w));                     // and the old array no longer holds them
+        Assert.Empty(SetupField<Dictionary<int, string>>(page, "_quizAnswers"));
+    }
+
+    [Fact]
+    public void Leaving_Setup_lets_go_of_a_typed_phrase_and_the_passphrases()
+    {
+        // The same for what a user types: a phrase to restore from and the passphrases, sent or not.
+        var vault = new LoadedVault { Words = null };
+        Wire(vault, new FakeReader(), new FakeRelay());
+        var cut = RenderComponent<Setup>();
+        cut.FindAll("button").First(b => b.TextContent.Contains("Advanced")).Click();
+        cut.FindAll("button").First(b => b.TextContent.Contains("Restore from")).Click();
+        for (var i = 0; i < 3; i++) cut.FindAll("input[type='password']")[i].Change("correct horse");   // found afresh: a change re-renders
+        cut.Find("textarea").Change(TestMnemonic);
+
+        var page = cut.Instance;
+        Assert.Equal((TestMnemonic, "correct horse", "correct horse", "correct horse"),
+            (SetupField<string>(page, "_restoreWords"), SetupField<string>(page, "_createPassphrase"), SetupField<string>(page, "_createPassphraseConfirm"), SetupField<string>(page, "_restorePassphrase")));
+
+        DisposeComponents();
+
+        Assert.Equal(("", "", "", ""),
+            (SetupField<string>(page, "_restoreWords"), SetupField<string>(page, "_createPassphrase"), SetupField<string>(page, "_createPassphraseConfirm"), SetupField<string>(page, "_restorePassphrase")));
+    }
 }

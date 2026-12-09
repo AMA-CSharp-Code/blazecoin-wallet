@@ -191,6 +191,7 @@ public class LiteWalletServiceTests
 
         Assert.False(refused.Success);
         Assert.Equal(15_000_000, refused.SpendableNow);
+        Assert.True(refused.AmountChanged);
         Assert.Contains("Nothing was sent", refused.Error);
         Assert.Null(gateway.CapturedBroadcastHex);                                  // was a 15 BLZ transaction
 

@@ -1,0 +1,140 @@
+using NBitcoin;
+using NBitcoin.DataEncoders;
+
+namespace Blazecoin.AtomicSwap.Tests;
+
+/// <summary>What the fake node does with the next broadcast.</summary>
+public enum Fault
+{
+    None,
+    /// <summary>The transaction is taken, but the caller gets no answer (a timeout after the node accepted it).</summary>
+    LandsButNoAnswer,
+    /// <summary>The transaction never arrives and the caller gets no answer.</summary>
+    LostAndNoAnswer,
+    /// <summary>The node refuses it.</summary>
+    Refuse,
+}
+
+/// <summary>
+/// An in-memory chain that enforces what matters to a swap: an output is spent once, scripts are
+/// run by NBitcoin's interpreter (P2SH, strict DER, low S, CHECKLOCKTIMEVERIFY), and a
+/// transaction with a lock time is refused until the tip reaches it. It is both the chain client
+/// and the funding wallet of one coin.
+/// </summary>
+public sealed class FakeChain : IChainClient, IFundingWallet
+{
+    private const ScriptVerify Rules = ScriptVerify.P2SH | ScriptVerify.DerSig | ScriptVerify.StrictEnc | ScriptVerify.LowS
+        | ScriptVerify.NullFail | ScriptVerify.CheckLockTimeVerify | ScriptVerify.MinimalData | ScriptVerify.SigPushOnly;
+
+    private static readonly Script AnyoneCanSpend = new(OpcodeType.OP_TRUE);
+
+    private readonly Dictionary<OutPoint, (TxOut Out, long Height)> _unspent = [];
+    private readonly Dictionary<OutPoint, Transaction> _spentBy = [];
+    private readonly Dictionary<uint256, long> _txHeight = [];   // 0 = mempool
+    private int _coinCounter;
+
+    public long Height { get; private set; } = 1000;
+    public Queue<Fault> Faults { get; } = new();
+    /// <summary>When set, every broadcast is refused (a node that will not take our transaction).</summary>
+    public bool RefuseAll { get; set; }
+    /// <summary>What the node says about CHECKLOCKTIMEVERIFY being a block rule. False = a chain before its timelock fork.</summary>
+    public bool TimelocksAreConsensus { get; set; } = true;
+    /// <summary>Transactions the network took, in order (the wallet's source coins are not transactions).</summary>
+    public List<Transaction> Accepted { get; } = [];
+    public int BroadcastCalls { get; private set; }
+
+    public void Mine(int blocks = 1)
+    {
+        Height++;
+        foreach (var id in _txHeight.Where(t => t.Value == 0).Select(t => t.Key).ToList()) _txHeight[id] = Height;
+        foreach (var op in _unspent.Where(u => u.Value.Height == 0).Select(u => u.Key).ToList())
+            _unspent[op] = (_unspent[op].Out, Height);
+        Height += blocks - 1;
+    }
+
+    /// <summary>Satoshis sitting unspent at a script.</summary>
+    public long BalanceOf(string scriptHex) =>
+        _unspent.Values.Where(u => Encoders.Hex.EncodeData(u.Out.ScriptPubKey.ToBytes()) == scriptHex).Sum(u => u.Out.Value.Satoshi);
+
+    // ---- IChainClient ----
+
+    public Task<bool> EnforcesTimelocksAsync(CancellationToken ct = default) => Task.FromResult(TimelocksAreConsensus);
+
+    public Task<long> GetHeightAsync(CancellationToken ct = default) => Task.FromResult(Height);
+
+    public Task<LegView> ObserveAsync(string txId, int vout, long scanFromHeight, CancellationToken ct = default)
+    {
+        var op = new OutPoint(uint256.Parse(txId), vout);
+        if (_unspent.TryGetValue(op, out var coin))
+            return Task.FromResult(new LegView(Height, OutputStatus.Unspent, Depth(coin.Height), coin.Out.Value.Satoshi,
+                Encoders.Hex.EncodeData(coin.Out.ScriptPubKey.ToBytes())));
+        if (_spentBy.TryGetValue(op, out var spender))
+            return Task.FromResult(new LegView(Height, OutputStatus.Spent,
+                Spend: new SpendView(spender.GetHash().ToString(), spender.ToHex(), Depth(_txHeight[spender.GetHash()]))));
+        return Task.FromResult(new LegView(Height, OutputStatus.NotSeen));
+    }
+
+    public Task<BroadcastResult> BroadcastAsync(string rawTxHex, CancellationToken ct = default)
+    {
+        BroadcastCalls++;
+        var fault = Faults.Count > 0 ? Faults.Dequeue() : Fault.None;
+        if (fault == Fault.LostAndNoAnswer) return Task.FromResult(new BroadcastResult(BroadcastStatus.Unknown, "timeout"));
+        if (fault == Fault.Refuse || RefuseAll) return Task.FromResult(new BroadcastResult(BroadcastStatus.Rejected, "refused by the test"));
+
+        var result = Take(Transaction.Parse(rawTxHex, Network.Main));
+        return Task.FromResult(fault == Fault.LandsButNoAnswer ? new BroadcastResult(BroadcastStatus.Unknown, "timeout") : result);
+    }
+
+    private BroadcastResult Take(Transaction tx)
+    {
+        if (_txHeight.ContainsKey(tx.GetHash())) return new(BroadcastStatus.AlreadyKnown);
+
+        if (tx.LockTime.Value != 0 && tx.Inputs.Any(i => i.Sequence != Sequence.Final) && tx.LockTime.Value > Height)
+            return new(BroadcastStatus.Rejected, "non-final");
+
+        long inSum = 0;
+        for (var i = 0; i < tx.Inputs.Count; i++)
+        {
+            if (!_unspent.TryGetValue(tx.Inputs[i].PrevOut, out var coin))
+                return new(BroadcastStatus.Rejected, "bad-txns-inputs-missingorspent");
+            inSum += coin.Out.Value.Satoshi;
+            if (coin.Out.ScriptPubKey == AnyoneCanSpend) continue;
+            if (!tx.Inputs.AsIndexedInputs().ElementAt(i).VerifyScript(coin.Out, Rules, out var error))
+                return new(BroadcastStatus.Rejected, "script: " + error);
+        }
+        if (tx.Outputs.Sum(o => o.Value.Satoshi) > inSum) return new(BroadcastStatus.Rejected, "bad-txns-in-belowout");
+
+        foreach (var input in tx.Inputs)
+        {
+            _unspent.Remove(input.PrevOut);
+            _spentBy[input.PrevOut] = tx;
+        }
+        for (var n = 0; n < tx.Outputs.Count; n++) _unspent[new OutPoint(tx.GetHash(), n)] = (tx.Outputs[n], 0);
+        _txHeight[tx.GetHash()] = 0;
+        Accepted.Add(tx);
+        return new(BroadcastStatus.Accepted);
+    }
+
+    private int Depth(long height) => height == 0 ? 0 : (int)(Height - height + 1);
+
+    // ---- IFundingWallet ----
+
+    public int FundingsPrepared { get; private set; }
+
+    public Task<string> PrepareFundingAsync(string contractHex, long amountSat, CancellationToken ct = default)
+    {
+        FundingsPrepared++;
+        // A coin of the wallet's, a little larger than the amount so there is change.
+        var source = new OutPoint(new uint256((ulong)++_coinCounter), 0);
+        _unspent[source] = (new TxOut(Money.Satoshis(amountSat + 5_000), AnyoneCanSpend), Height);
+
+        var tx = Network.Main.CreateTransaction();
+        tx.Inputs.Add(new TxIn(source));
+        tx.Outputs.Add(new TxOut(Money.Satoshis(4_000), new Key().PubKey.Hash.ScriptPubKey));   // change first: the contract is not always output 0
+        tx.Outputs.Add(new TxOut(Money.Satoshis(amountSat), HtlcContract.FundingScript(new Script(Encoders.Hex.DecodeData(contractHex)))));
+        return Task.FromResult(tx.ToHex());
+    }
+
+    public Task<string> NewPayoutScriptAsync(CancellationToken ct = default) =>
+        Task.FromResult(Encoders.Hex.EncodeData(new Key().PubKey.Hash.ScriptPubKey.ToBytes()));
+}

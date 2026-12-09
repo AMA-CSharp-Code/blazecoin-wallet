@@ -16,6 +16,11 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    # A whole run takes about five minutes. Without a limit a test that never returns holds the
+    # runner for GitHub's six hours, and Windows minutes are billed double on a private repo.
+    # --blame-hang below stops a test host that has been silent for three minutes and names the
+    # test that was running.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +33,7 @@ jobs:
         run: dotnet restore BlazecoinWallet.Core.Tests/BlazecoinWallet.Core.Tests.csproj
 
       - name: Test
-        run: dotnet test BlazecoinWallet.Core.Tests/BlazecoinWallet.Core.Tests.csproj -c Release --no-restore --verbosity normal
+        run: dotnet test BlazecoinWallet.Core.Tests/BlazecoinWallet.Core.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang --blame-hang-timeout 3m --blame-hang-dump-type none
 
       - name: Restore (Lite suites)
         run: |
@@ -37,10 +42,10 @@ jobs:
           dotnet restore BlazecoinWallet.Lite.Gateway.Tests/BlazecoinWallet.Lite.Gateway.Tests.csproj
 
       - name: Test (Lite.Core)
-        run: dotnet test BlazecoinWallet.Lite.Core.Tests/BlazecoinWallet.Lite.Core.Tests.csproj -c Release --no-restore --verbosity normal
+        run: dotnet test BlazecoinWallet.Lite.Core.Tests/BlazecoinWallet.Lite.Core.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang --blame-hang-timeout 3m --blame-hang-dump-type none
 
       - name: Test (Lite.UI)
-        run: dotnet test BlazecoinWallet.Lite.UI.Tests/BlazecoinWallet.Lite.UI.Tests.csproj -c Release --no-restore --verbosity normal
+        run: dotnet test BlazecoinWallet.Lite.UI.Tests/BlazecoinWallet.Lite.UI.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang --blame-hang-timeout 3m --blame-hang-dump-type none
 
       - name: Test (Lite.Gateway)
-        run: dotnet test BlazecoinWallet.Lite.Gateway.Tests/BlazecoinWallet.Lite.Gateway.Tests.csproj -c Release --no-restore --verbosity normal
+        run: dotnet test BlazecoinWallet.Lite.Gateway.Tests/BlazecoinWallet.Lite.Gateway.Tests.csproj -c Release --no-restore --verbosity normal --blame-hang --blame-hang-timeout 3m --blame-hang-dump-type none

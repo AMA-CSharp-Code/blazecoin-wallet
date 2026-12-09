@@ -31,7 +31,10 @@ public class AutoPayoutServiceTests
         /// <summary>What a send answers; null (the default) is "no txid returned".</summary>
         public string? Txid { get; set; }
 
-        public Task<string?> SendAsync(SendRequest request, CancellationToken ct = default) { Sent.Add(request); return Task.FromResult(Txid); }
+        /// <summary>Runs while a send is with the daemon: what the page, or the user, does in that moment.</summary>
+        public Action<SendRequest>? WhileSending { get; set; }
+
+        public Task<string?> SendAsync(SendRequest request, CancellationToken ct = default) { Sent.Add(request); WhileSending?.Invoke(request); return Task.FromResult(Txid); }
         public Task<decimal?> EstimateFeeAsync(SendRequest request, CancellationToken ct = default) => Task.FromResult<decimal?>(null);
 
         /// <summary>The one payout that went out: where, how much, and from which wallet by name.</summary>
@@ -65,6 +68,81 @@ public class AutoPayoutServiceTests
         Assert.Throws<ArgumentNullException>(() => new AutoPayoutService(rpc, store, null!, new FakeDaemon(), policy));
         Assert.Throws<ArgumentNullException>(() => new AutoPayoutService(rpc, store, binding, null!, policy));
         Assert.Throws<ArgumentNullException>(() => new AutoPayoutService(rpc, store, binding, new FakeDaemon(), null!));
+    }
+
+    // ----- the destination is fixed for the whole payout (bug-bounty report 2026-12-03) -----
+
+    /// <summary>A live split payout of 300 above the threshold, in three sends of 100.</summary>
+    private static (AutoPayoutService svc, FakeDaemon rpc) ThreeBatches()
+    {
+        var (svc, rpc, _) = Make(spendable: 400m);
+        rpc.Txid = "txid123";
+        svc.Threshold = 100m; svc.Address = TestAddr.Payout; svc.Mode = "above";
+        svc.Batch = "split"; svc.BatchSize = 100m; svc.Live = true;
+        return (svc, rpc);
+    }
+
+    [Fact]
+    public async Task a_destination_edited_while_a_split_payout_is_going_out_is_not_followed_by_the_rest_of_it()
+    {
+        // The address box is two-way bound and stays editable while the engine is armed, and the
+        // engine read it again for every send. A change made during the first send took the second
+        // and third with it.
+        var (svc, rpc) = ThreeBatches();
+        rpc.WhileSending = _ => svc.Address = TestAddr.Friend;      // the user picks another payee mid-payout
+        await svc.StartAsync();
+        await svc.TickAsync(fire: true);
+
+        Assert.Equal(3, rpc.Sent.Count);
+        Assert.All(rpc.Sent, r => Assert.Equal(TestAddr.Payout, r.Address));
+        Assert.Equal(new[] { 100m, 100m, 100m }, rpc.Sent.Select(r => r.Amount));
+        Assert.All(rpc.Sent, r => Assert.Equal(Wallet, r.Wallet));
+        Assert.Contains("Payout complete", svc.Reason);
+    }
+
+    [Fact]
+    public async Task an_address_the_wallet_never_pays_cannot_slip_in_after_the_check()
+    {
+        // The B... or BQ... rule was applied once, before the first send; the later sends took
+        // whatever the box held by then, with only the spaces trimmed.
+        var (svc, rpc) = ThreeBatches();
+        rpc.WhileSending = _ => svc.Address = "  " + TestAddr.NotPayable[0] + "  ";
+        await svc.StartAsync();
+        await svc.TickAsync(fire: true);
+
+        Assert.Equal(3, rpc.Sent.Count);
+        Assert.All(rpc.Sent, r => Assert.Equal(TestAddr.Payout, r.Address));
+    }
+
+    [Fact]
+    public async Task the_payee_saved_after_a_payout_is_the_one_that_was_paid()
+    {
+        var (svc, rpc) = ThreeBatches();
+        svc.Label = "Cold store";
+        (string Address, string Label)? saved = null;
+        svc.SavePayee = (address, label) => { saved = (address, label); return Task.CompletedTask; };
+        rpc.WhileSending = _ => svc.Address = TestAddr.Friend;
+        await svc.StartAsync();
+        await svc.TickAsync(fire: true);
+
+        Assert.Equal((TestAddr.Payout, "Cold store"), saved);
+    }
+
+    [Fact]
+    public async Task an_edit_made_between_checks_is_checked_like_any_other_before_it_is_paid()
+    {
+        // Not frozen at Start, on purpose: the box is the setting. What is fixed is one payout.
+        var (svc, rpc) = ThreeBatches();
+        await svc.StartAsync();
+        svc.Address = TestAddr.NotPayable[0];
+        await svc.TickAsync(fire: true);
+        Assert.Empty(rpc.Sent);
+        Assert.StartsWith("Paused:", svc.Reason);
+
+        svc.Address = TestAddr.Friend;
+        await svc.TickAsync(fire: true);
+        Assert.All(rpc.Sent, r => Assert.Equal(TestAddr.Friend, r.Address));
+        Assert.Equal(3, rpc.Sent.Count);
     }
 
     [Fact]

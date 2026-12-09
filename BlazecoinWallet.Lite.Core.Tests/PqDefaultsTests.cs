@@ -453,15 +453,18 @@ public class PqDefaultsTests
     }
 
     [Fact]
-    public void The_room_in_one_transaction_is_26_post_quantum_inputs_or_664_legacy_ones()
+    public void The_room_in_one_transaction_is_26_post_quantum_inputs_or_668_legacy_ones()
     {
         var pq = W.GetPqKey(0).Address();
         var legacy = W.GetReceiveAddress(0);
 
         Assert.Equal(new LiteMaxSend(26, 1), LiteTxSize.Fit(Enumerable.Repeat((pq, 1L), 27)));
-        Assert.Equal(new LiteMaxSend(664, 36), LiteTxSize.Fit(Enumerable.Repeat((legacy, 1L), 700)));
+        Assert.Equal(new LiteMaxSend(668, 32), LiteTxSize.Fit(Enumerable.Repeat((legacy, 1L), 700)));   // the desktop's size for a legacy input: one model for both wallets
         Assert.Equal(new LiteMaxSend(3, 0), LiteTxSize.Fit([(pq, 1L), (legacy, 1L), (pq, 1L)]));   // an ordinary wallet: everything goes
-        Assert.True(26 * LiteTxSize.PostQuantumInput <= LiteTxSize.InputBudget);
-        Assert.True(27 * LiteTxSize.PostQuantumInput > LiteTxSize.InputBudget);
+        Assert.True(26 * TransactionRoom.InputBytes(pq) <= TransactionRoom.InputBudget);
+        Assert.True(27 * TransactionRoom.InputBytes(pq) > TransactionRoom.InputBudget);
+        Assert.Equal(BlazecoinWallet.Core.Services.TransactionSizes.LegacyInput, TransactionRoom.InputBytes(legacy));
+        var room = new TransactionRoom(); room.Take(pq); Assert.Equal(TransactionRoom.InputBytes(pq), room.Used);
+        Assert.False(room.HasRoomFor(pq, pendingBytes: TransactionRoom.InputBudget));   // room spoken for by coins still being checked counts
     }
 }

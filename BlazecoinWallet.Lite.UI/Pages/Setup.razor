@@ -2,6 +2,7 @@
 @layout LiteLayout
 @inject LiteWalletService Wallet
 @inject NavigationManager Nav
+@implements IDisposable
 
 @* A phrase or a private key is shown or typed here: keep the window out of screen capture. *@
 <SecretScreen />
@@ -192,5 +193,25 @@
         // A passed quiz PROVES the written backup — clears the Home warning chip.
         await Wallet.MarkBackupVerifiedAsync();
         Nav.NavigateTo("");
+    }
+
+    /// <summary>
+    /// Leaving the page lets go of every secret it was shown or given: the new phrase and its
+    /// words, a phrase typed to restore, the passphrases, the quiz answers (bug-bounty report
+    /// 2026-12-03; the Sweep page has done the same for its private key since SOLID_AUDIT S5).
+    /// This is tidiness, not erasure: a .NET string cannot be wiped, only made unreachable sooner.
+    /// The page keeps them until then on purpose: the quiz checks against the words, and
+    /// "Show my words again" shows them.
+    /// </summary>
+    public void Dispose()
+    {
+        _freshMnemonic = null;
+        Array.Clear(_words);
+        _words = [];
+        _restoreWords = string.Empty;
+        _createPassphrase = string.Empty;
+        _createPassphraseConfirm = string.Empty;
+        _restorePassphrase = string.Empty;
+        _quizAnswers.Clear();
     }
 }

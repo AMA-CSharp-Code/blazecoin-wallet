@@ -74,6 +74,43 @@ public class WalletLockingTests
         Assert.Equal(2, vault.Loads);
     }
 
+    private static LiteHdWallet HeldWallet(LiteWalletService svc) =>
+        (LiteHdWallet)typeof(LiteWalletService).GetField("_wallet", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(svc)!;
+
+    [Fact]
+    public async Task Lock_wipes_the_wallet_object_it_drops_so_a_reference_kept_from_before_gives_nothing()
+    {
+        // Bug-bounty report 2026-12-03: Lock() only let go of the object. Anything that still held
+        // it (a look-ahead, a send in flight) could go on reading the phrase and every key.
+        var reader = new NullReader();
+        var svc = new LiteWalletService(new CountingVault(), reader, reader);
+        Assert.True(await svc.UnlockAsync());
+        var kept = HeldWallet(svc);
+        var address = kept.GetReceiveAddress(0);
+
+        svc.Lock();
+
+        Assert.Throws<ObjectDisposedException>(() => kept.MnemonicWords);
+        Assert.Throws<ObjectDisposedException>(() => kept.GetPrivateKey(0));
+        Assert.Throws<ObjectDisposedException>(() => kept.GetPqKey(0));
+        Assert.True(await svc.UnlockAsync());                       // and the next unlock is a fresh, working wallet
+        Assert.Equal(address, HeldWallet(svc).GetReceiveAddress(0));
+        svc.Lock();
+        svc.Lock();                                                 // locking a locked wallet is harmless
+    }
+
+    [Fact]
+    public async Task Reset_wipes_the_wallet_object_too()
+    {
+        var reader = new NullReader();
+        var svc = new LiteWalletService(new CountingVault(), reader, reader);
+        Assert.True(await svc.UnlockAsync());
+        var kept = HeldWallet(svc);
+
+        await svc.ResetAsync();
+
+        Assert.Throws<ObjectDisposedException>(() => kept.GetPrivateKey(0));
+    }
     private sealed class CountingVault : ISeedVault
     {
         // The standard test mnemonic (BIP39 vector) — any valid 12 words will do.

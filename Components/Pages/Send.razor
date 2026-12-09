@@ -918,13 +918,19 @@
         {
             var spendableNow = (await RpcService.GetBalancesAsync())?.Mine?.Trusted ?? 0m;
             if (ActiveWalletMoved(out var movedAtRecheck)) { _error = movedAtRecheck; _confirming = false; return; }
-            if (spendableNow != _amount)
+            // What to do with the second reading is SendMaxRecheck's decision (Core, tested); this page shows it.
+            var was = _amount!.Value;
+            var recheck = BlazecoinWallet.Core.Services.Send.SendMaxRecheck.Of(was, spendableNow);
+            if (recheck.Outcome == BlazecoinWallet.Core.Services.Send.SendMaxRecheckOutcome.NothingToSend)
             {
-                if (spendableNow <= 0m) { _error = "No spendable balance to send."; _confirming = false; return; }
-                var was = _amount!.Value;
-                _amount = spendableNow;
-                _estimatedFee = await SendRpc.EstimateFeeAsync(RequestFor(spendableNow, subtractFee: true));
-                _error = $"Your spendable balance changed since you reviewed this payment: it was {AmountFormat.Format(was, _amtUnit, _amtDecimals)} and is now {AmountFormat.Format(spendableNow, _amtUnit, _amtDecimals)}. Nothing was sent. Check the new amount and confirm again.";
+                _error = BlazecoinWallet.Core.Services.Send.SendMaxRecheck.NothingToSendMessage; _confirming = false; return;
+            }
+            if (recheck.Outcome == BlazecoinWallet.Core.Services.Send.SendMaxRecheckOutcome.Changed)
+            {
+                _amount = recheck.Amount;
+                _estimatedFee = await SendRpc.EstimateFeeAsync(RequestFor(recheck.Amount, subtractFee: true));
+                _error = BlazecoinWallet.Core.Services.Send.SendMaxRecheck.ChangedMessage(
+                    AmountFormat.Format(was, _amtUnit, _amtDecimals), AmountFormat.Format(recheck.Amount, _amtUnit, _amtDecimals));
                 return;
             }
         }

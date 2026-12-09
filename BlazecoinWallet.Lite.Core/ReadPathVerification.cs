@@ -17,7 +17,7 @@ internal sealed record SpendableCoins(List<LiteOwnedUtxo> Spendable, long Immatu
     public long Total => Spendable.Sum(u => u.Utxo.Amount);
 
     /// <summary>Confirmed coins passed over ONLY because the transaction had no room left for
-    /// them (<see cref="LiteTxSize"/>). They were not examined further: they wait for the next send.</summary>
+    /// them (<see cref="TransactionRoom"/>). They were not examined further: they wait for the next send.</summary>
     public long NoRoomSatoshis { get; init; }
 }
 
@@ -219,18 +219,18 @@ internal sealed class ReadPathVerification
     /// whole spend. Stops once <paramref name="needSatoshis"/> is covered (null = take
     /// everything) or <paramref name="maxCoins"/> are picked; coins not reached are in no total.
     /// </summary>
-    /// <param name="inputBudget">The bytes the picked coins may take as inputs of one transaction
-    /// (<see cref="LiteTxSize"/>; bug-bounty report 2026-11-30). A coin that does not fit what is
+    /// <param name="room">The room in the one transaction these coins are for
+    /// (<see cref="TransactionRoom"/>; bug-bounty report 2026-11-30); null = no limit. A coin that does not fit what is
     /// left is passed over for smaller ones and counted in <see cref="SpendableCoins.NoRoomSatoshis"/>;
     /// it gets another look if a coin picked ahead of it fails its checks and frees the room.</param>
     public async Task<SpendableCoins> ProveSpendableAsync(IEnumerable<LiteOwnedUtxo> listed, long? needSatoshis,
-        int maxCoins, CancellationToken ct, int inputBudget = int.MaxValue)
+        int maxCoins, CancellationToken ct, TransactionRoom? room = null)
     {
         var queue = listed.OrderByDescending(u => u.Utxo.Amount).ToList();
         var picked = new List<LiteOwnedUtxo>();
         var noRoom = new List<LiteOwnedUtxo>();
         long gathered = 0, immature = 0, unverified = 0, unconfirmed = 0;
-        var pickedBytes = 0;
+        room ??= TransactionRoom.Unlimited();   // the one rule for what fits; this method only asks it
         string? reason = null;
 
         var next = 0;
@@ -240,7 +240,7 @@ internal sealed class ReadPathVerification
             {
                 // Everything was looked at once. Coins that had no room while others were still being
                 // checked get their look now, if the room is really there.
-                var fit = noRoom.Where(c => pickedBytes + LiteTxSize.InputBytes(c.Address) <= inputBudget).ToList();
+                var fit = noRoom.Where(c => room.HasRoomFor(c.Address)).ToList();
                 if (fit.Count == 0) break;
                 noRoom = noRoom.Except(fit).ToList();
                 queue = fit;
@@ -256,11 +256,10 @@ internal sealed class ReadPathVerification
             {
                 var coin = queue[next++];
                 if (TrustedConfirmations(coin.Utxo) <= 0) { unconfirmed += coin.Utxo.Amount; continue; }   // nothing to prove until it is mined
-                var size = LiteTxSize.InputBytes(coin.Address);
-                if ((long)pickedBytes + roundBytes + size > inputBudget) { noRoom.Add(coin); continue; }   // no room in this transaction
+                if (!room.HasRoomFor(coin.Address, roundBytes)) { noRoom.Add(coin); continue; }   // no room in this transaction
                 round.Add(coin);
                 roundSatoshis += coin.Utxo.Amount;
-                roundBytes += size;
+                roundBytes += TransactionRoom.InputBytes(coin.Address);
             }
 
             // 1. Proven to exist, with what the chain says of it.
@@ -290,7 +289,7 @@ internal sealed class ReadPathVerification
                 if (!IsMature(coin.Utxo)) { immature += coin.Utxo.Amount; continue; }
                 picked.Add(coin with { Verified = true });
                 gathered += coin.Utxo.Amount;
-                pickedBytes += LiteTxSize.InputBytes(coin.Address);
+                room.Take(coin.Address);
             }
         }
         return new SpendableCoins(picked, immature, unverified, unconfirmed, reason) { NoRoomSatoshis = noRoom.Sum(c => c.Utxo.Amount) };

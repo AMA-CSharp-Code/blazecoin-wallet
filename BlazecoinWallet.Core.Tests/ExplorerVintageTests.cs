@@ -28,6 +28,7 @@ public class ExplorerVintageTests
     [InlineData(6, 3_141_592, "pi-block")]
     [InlineData(7, 4_194_001, "phoenix-413")]
     [InlineData(8, 4_250_880, "quantum-epoch")]
+    [InlineData(9, 4_750_000, "atomic-age")]
     [InlineData(10, 1_051_200, "halving-1")]
     [InlineData(13, 4_204_800, "halving-4")]
     [InlineData(51, 1_111_111, "repdigit-1")]
@@ -73,7 +74,6 @@ public class ExplorerVintageTests
     }
 
     [Theory]
-    [InlineData(9)]     // halving 0 is not a bucket
     [InlineData(50)]    // repdigit 0
     [InlineData(60)]    // leap base itself
     [InlineData(100)]   // milestone 0

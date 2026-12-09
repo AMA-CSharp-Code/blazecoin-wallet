@@ -8,12 +8,26 @@ namespace BlazecoinWallet.Lite;
 /// convenience/shoulder-surf guard. The PIN is stored only as a PBKDF2 salt+hash, never
 /// reversible. Persisted per platform.
 /// </summary>
-public interface IPinLock
+public interface IPinLock : IForgottenWithWallet
 {
     bool IsSet { get; }
     void Set(string pin);
     bool Verify(string pin);
     void Clear();
+
+    /// <summary>A forgotten wallet's PIN goes with it. Written here once, so no PIN store has to repeat it.</summary>
+    void IForgottenWithWallet.ForgetWithWallet() => Clear();
+}
+
+/// <summary>
+/// Something kept on the device FOR a wallet that must go when "Forget this wallet" is used: its app-lock PIN, the
+/// count of wrong guesses at it. "Forget" used to take each such thing as its own parameter and grew one per
+/// bug-bounty report (the PIN on 2026-11-06, the guessing count on 2026-11-30); it now takes any number of these,
+/// so the next one needs no change to the wallet service (design review 2026-11-30).
+/// </summary>
+public interface IForgottenWithWallet
+{
+    void ForgetWithWallet();
 }
 
 /// <summary>Salted PBKDF2(SHA256) hashing shared by every <see cref="IPinLock"/> — a short

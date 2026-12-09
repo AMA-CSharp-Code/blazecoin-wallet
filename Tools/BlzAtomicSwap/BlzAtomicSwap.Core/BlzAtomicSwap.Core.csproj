@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The swap proof's library (ATOMIC_SWAPS.md s6 + s6a in the node repo): a hash-time-locked
+       contract swap between two Bitcoin-family chains, split one job per part. Depends on
+       NBitcoin for script, transaction and signature encoding and on nothing else of the wallet. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Blazecoin.AtomicSwap</RootNamespace>
+    <AssemblyName>BlzAtomicSwap.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NBitcoin" Version="10.0.7" />
+  </ItemGroup>
+
+</Project>

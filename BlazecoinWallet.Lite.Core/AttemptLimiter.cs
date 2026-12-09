@@ -50,8 +50,11 @@ public sealed class InMemoryAttemptLimiterState : IAttemptLimiterState
 /// platform keystore, a separate OS account), and on the web the wallet password, which
 /// encrypts the seed with a slow key derivation and is what a PIN never was.</para>
 /// </summary>
-public sealed class AttemptLimiter
+public sealed class AttemptLimiter : IForgottenWithWallet
 {
+    /// <summary>A forgotten wallet's guessing count goes with it: the next wallet starts with a clean one.</summary>
+    public void ForgetWithWallet() => Reset();
+
     public const int MaxMisses = 5;
     /// <summary>The first wait.</summary>
     public static readonly TimeSpan Lockout = TimeSpan.FromSeconds(30);

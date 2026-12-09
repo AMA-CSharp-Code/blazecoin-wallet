@@ -18,7 +18,7 @@ namespace BlazecoinWallet.Core.Services.Consolidation;
 /// </summary>
 public static class ConsolidationPlanner
 {
-    public const long DefaultFeeRateSatPerKb = QuantumSweepPlanner.DefaultFeeRateSatPerKb;
+    public const long DefaultFeeRateSatPerKb = FeePolicy.DefaultFeeRateSatPerKb;
 
     /// <summary>What a batch is filled to. The 1,000 bytes kept back cover the size model's slack
     /// (signature lengths vary by a byte or two, and a count above 252 takes two more bytes). It
@@ -75,7 +75,7 @@ public static class ConsolidationPlanner
         {
             if (o.Confirmations < minConfirmations) { unconfirmed++; continue; }
             if (maxCoinSatoshis is { } ceiling && o.Satoshis > ceiling) { above++; continue; }
-            if (o.Satoshis <= QuantumSweepPlanner.FeeFor(InputBytes(o), Math.Clamp(feeRateSatPerKb, 0, QuantumSweepPlanner.MaxFeeRateSatPerKb))) { notWorth++; continue; }
+            if (o.Satoshis <= FeePolicy.FeeFor(InputBytes(o), FeePolicy.Clamp(feeRateSatPerKb))) { notWorth++; continue; }
             coins.Add(o);
         }
         var ordered = coins
@@ -98,7 +98,7 @@ public static class ConsolidationPlanner
         if (PayableAddress.Problem(destination, "destination") is { } notPayable) return SweepPlanResult.Fail(notPayable);
         var kind = QuantumSweepPlanner.KindOf(destination);
         if (kind is null) return SweepPlanResult.Fail("The destination cannot be paid.");
-        if (QuantumSweepPlanner.FeeRateProblem(feeRateSatPerKb) is { } badRate) return SweepPlanResult.Fail(badRate);
+        if (FeePolicy.RateProblem(feeRateSatPerKb) is { } badRate) return SweepPlanResult.Fail(badRate);
         if (maxCoinSatoshis is <= 0) return SweepPlanResult.Fail("The coin size limit must be more than zero.");
         destination = destination.Trim();
 
@@ -125,10 +125,10 @@ public static class ConsolidationPlanner
         foreach (var batch in Batches(coins, OutputBytes(kind.Value)))
         {
             if (batch.Inputs.Count < 2) { leftover += batch.Inputs.Count; continue; }   // one coin merges nothing
-            var fee = QuantumSweepPlanner.FeeFor(batch.Bytes, feeRateSatPerKb);
+            var fee = FeePolicy.FeeFor(batch.Bytes, feeRateSatPerKb);
             var total = batch.Inputs.Sum(i => i.Satoshis);
             var output = total - fee;
-            if (fee < 0 || output > total) return SweepPlanResult.Fail("The fee could not be worked out for that fee rate.");
+            if (!FeePolicy.IsSane(total, fee)) return SweepPlanResult.Fail("The fee could not be worked out for that fee rate.");
             if (output < floor)
             {
                 warnings.Add($"A batch of {batch.Inputs.Count:N0} coins worth {total:N0} sats would leave {output:N0} sats after the fee, below the {floor:N0} dust floor. Left alone.");

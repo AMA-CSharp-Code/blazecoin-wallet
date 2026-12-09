@@ -6,7 +6,8 @@ namespace BlazecoinWallet.Core.Services.Provenance.Explorer;
 /// Translates the explorer's numeric vintage keys into the wallet's own
 /// <see cref="MintVintage"/> buckets, so a row the explorer reports lands on the same key
 /// the local tracer would have produced and the two can be laid side by side.
-/// Mirrors the Indexer's <c>VintageYears</c>: 0–8 are one-off blocks, 9+N a halving,
+/// Mirrors the Indexer's <c>VintageYears</c>: 0–9 are one-off blocks (9, the halving base itself, is
+/// Atomic Age), 9+N a halving,
 /// 50+d a repdigit, 60+i a leap day, 100+m a 500,000-block milestone, and anything from
 /// 2000 up is a calendar year. If the Indexer adds a bucket this map does not know, the
 /// row is reported as unknown rather than guessed.
@@ -22,6 +23,8 @@ public static class ExplorerVintageKeys
     public const int PiKey = 6;
     public const int Phoenix413Key = 7;
     public const int QuantumEpochKey = 8;
+    /// <summary>Atomic Age, block 4,750,000. Key 9 is the halving base, which no halving ever uses (halving 1 is 10).</summary>
+    public const int AtomicAgeKey = 9;
     public const int HalvingKeyBase = 9;
     public const int RepdigitKeyBase = 50;
     public const int LeapKeyBase = 60;
@@ -53,6 +56,7 @@ public static class ExplorerVintageKeys
             case FirstV2Key: return Single(VintageClassifier.FirstV2Height);
             case Phoenix413Key: return Single(VintageClassifier.Phoenix413Height);
             case QuantumEpochKey: return Single(VintageClassifier.QuantumEpochHeight);
+            case AtomicAgeKey: return Single(VintageClassifier.AtomicAgeHeight);
         }
 
         if (key > HalvingKeyBase && key < RepdigitKeyBase)

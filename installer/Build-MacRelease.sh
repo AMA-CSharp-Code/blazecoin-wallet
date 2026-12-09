@@ -291,6 +291,62 @@ log "packaged $(du -h "$ZIP" | cut -f1) -> $ZIP"
 log "sha256 $SHA"
 
 # ---------------------------------------------------------------------------------------------------------
+# 3b. The node on its own — Blazecoin-Core-V<node version>-macos-universal.tar.gz
+# ---------------------------------------------------------------------------------------------------------
+# Windows and Linux each have a node download without the wallet; this is the macOS one, for anything that
+# installs a node by itself (BasicSwap, a pool, a block explorer). Same layout as the Linux archive: one
+# folder, blazecoin-<version>/, holding blazecoind and blazecoin-cli. It is made from the same two universal
+# binaries that went into the app. Added 2026-12-09 on the Windows box, syntax-checked only.
+#
+# This step must never cost the wallet build: it runs after the wallet zip is written, and a failure here is
+# reported and skipped. Its hash is NOT added to SHA256SUMS above (that file belongs to the wallet release);
+# the node release's SHA256SUMS lists all three platforms and is put together, and signed, on the dev box.
+NODE_VER="${DAEMON_VER#v}"
+NODE_TGZ="$OUT/node/Blazecoin-Core-V$NODE_VER-macos-universal.tar.gz"
+NODE_SHA=""
+package_node() {
+  local stage="$WORK/node-stage" top="blazecoin-$NODE_VER"
+  rm -rf "$stage" "$OUT/node" && mkdir -p "$stage/$top" "$OUT/node" || return 1
+  cp "$DAEMON_DIR/blazecoind" "$DAEMON_DIR/blazecoin-cli" "$stage/$top/" || return 1
+  # lipo + strip left the binaries without a valid signature, and Apple Silicon refuses to run unsigned code.
+  codesign --force --sign - "$stage/$top/blazecoind" >>"$LOG" 2>&1 || return 1
+  codesign --force --sign - "$stage/$top/blazecoin-cli" >>"$LOG" 2>&1 || return 1
+  "$stage/$top/blazecoind" --version >/dev/null 2>&1 || return 1
+  cp "$CORE/share/examples/blazecoin.conf" "$stage/$top/blazecoin.conf" 2>/dev/null || true
+  cat > "$stage/$top/README.txt" <<NODE_EOF
+Blazecoin Core $NODE_VER for macOS (Apple Silicon and Intel in one file each)
+
+  blazecoind      the node
+  blazecoin-cli   the command-line client for it
+
+Needs macOS 12 or newer. Nothing else to install.
+
+Run the node:        ./blazecoind -daemon
+Ask it something:    ./blazecoin-cli getblockchaininfo
+Stop it:             ./blazecoin-cli stop
+
+Data is kept in ~/Library/Application Support/BlazecoinV2.0/ - the same folder the Blazecoin Wallet V2 app
+uses, so do not run this node and the wallet app's own node at the same time.
+
+The binaries are ad-hoc signed, not notarized. If macOS blocks them because the archive was downloaded with
+a browser, clear the quarantine flag once:   xattr -dr com.apple.quarantine .
+
+Check the download: https://github.com/AMA-CSharp-Code/blazecoin-core (contrib/release-key/README.md)
+NODE_EOF
+  # COPYFILE_DISABLE keeps macOS tar from adding ._ companion files that Linux and Python tar would unpack.
+  ( cd "$stage" && COPYFILE_DISABLE=1 tar -czf "$NODE_TGZ" "$top" ) || return 1
+  NODE_SHA="$(shasum -a 256 "$NODE_TGZ" | cut -d' ' -f1)" || return 1
+  [ -n "$NODE_SHA" ] || return 1
+}
+if package_node; then
+  log "node archive $(du -h "$NODE_TGZ" | cut -f1) -> $NODE_TGZ"
+  log "node sha256 $NODE_SHA"
+else
+  NODE_SHA=""
+  log "WARNING: the standalone node archive was NOT made (see $LOG). The wallet zip above is complete and unaffected."
+fi
+
+# ---------------------------------------------------------------------------------------------------------
 # 4. Release notes draft (same voice as the Windows notes + the V1.5 macOS notes; edit before publishing)
 # ---------------------------------------------------------------------------------------------------------
 cat > "$OUT/RELEASE_NOTES.md" <<EOF
@@ -381,3 +437,18 @@ Publish (from a machine with gh authed as AMA-CSharp-Code; tag on the PUBLIC mir
     -R AMA-CSharp-Code/blazecoin-wallet --target main \\
     --title "Blazecoin Wallet $VER (macOS)" --notes-file "$OUT/RELEASE_NOTES.md"
 EOF
+
+if [ -n "$NODE_SHA" ]; then
+  cat <<EOF
+
+The node on its own (for the blazecoin-core release v$NODE_VER-macos, which is created on the dev box):
+  $NODE_TGZ
+  sha256  $NODE_SHA
+  1. Give the dev box that sha256 line. It goes into the node release's SHA256SUMS, which is signed there.
+  2. When the dev box has created the release, upload the archive from here:
+       gh release upload v$NODE_VER-macos "$NODE_TGZ" -R AMA-CSharp-Code/blazecoin-core
+EOF
+else
+  echo
+  echo "The standalone node archive was NOT made — see the WARNING above. Publish the wallet without it."
+fi

@@ -7,15 +7,19 @@ namespace BlazecoinWallet.Lite;
 /// <param name="Via">"gateway" normally; "p2p" when the broadcast rode the last-resort
 /// peer-to-peer fallback because every gateway was down.</param>
 /// <param name="Unconfirmed">True when the only evidence of delivery is ONE gateway's word: no
-/// second gateway could be asked and no network node accepted the transaction from this wallet
-/// directly (bug-bounty report 2026-11-09). The send may well have worked — but the receipt must
-/// say it is not confirmed yet instead of reading as delivered.</param>
+/// second gateway could be asked (bug-bounty report 2026-11-09). The wallet also pushes the
+/// transaction to network nodes itself, but a node reading it is not a node accepting it, so that
+/// push never clears this flag (bug-bounty report 2026-12-03). The send may well have worked — but
+/// the receipt must say it is not confirmed yet instead of reading as delivered.</param>
 public sealed record LiteSendResult(bool Success, string? TxId, string? Error, string Via = "gateway", bool Unconfirmed = false)
 {
     /// <summary>Set when a "send everything" was NOT sent because what the wallet can spend is no
     /// longer the amount the user reviewed: the amount it is now, for the review screen to show
     /// before asking again (bug-bounty report 2026-11-30).</summary>
     public long? SpendableNow { get; init; }
+
+    /// <summary>True when nothing was sent because the amount is no longer the one reviewed (<see cref="SpendableNow"/> has the new one).</summary>
+    public bool AmountChanged => SpendableNow is not null;
 
     /// <summary>What a receipt adds when <see cref="Unconfirmed"/> — one wording for every page.</summary>
     public const string UnconfirmedNote =
@@ -466,10 +470,16 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// idle/manual lock). The next <see cref="UnlockAsync"/> re-reads the vault, so a vault
     /// that has been re-locked forces the unlock ceremony again. Rotation state is persisted
     /// and reloaded on unlock, so nothing is lost.</summary>
+    /// <para>The keys are WIPED, not just let go of (bug-bounty report 2026-12-03): the wallet object
+    /// is disposed, so anything still holding it (a look-ahead or a send that was in flight) gets
+    /// <see cref="ObjectDisposedException"/> from then on instead of a key. See
+    /// <see cref="LiteHdWallet.Dispose"/> for what can and cannot be wiped.</para>
     public void Lock()
     {
+        var wallet = _wallet;
         _wallet = null;
         _lookAhead = null;
+        wallet?.Dispose();
     }
 
     /// <summary>Wipes the device wallet (the mnemonic backup remains the only recovery).</summary>
@@ -477,8 +487,10 @@ public sealed class LiteWalletService : IWalletUtxoSource
     {
         await _vault.ClearAsync();
         await _rotation.ResetAsync();
+        var wallet = _wallet;
         _wallet = null;
         _lookAhead = null;
+        wallet?.Dispose();
         _pipeline.Reset();
         _pendingSpent.Clear();
         _readPath.Clear();   // the checks, the spent-coin guard and the remembered coins
@@ -492,14 +504,17 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// "forgot PIN" path, because until now a PIN could not outlive its wallet — and the next
     /// wallet inherited the last one's saved state.
     /// </summary>
-    /// <param name="attempts">The guessing count that guarded that PIN and that wallet's phrase. It
-    /// is saved state too, and it was the part left behind (bug-bounty report 2026-11-30): the next
-    /// wallet made on the device started inside the last one's wait, and further up its ladder.</param>
-    public async Task ForgetDeviceWalletAsync(IPinLock? pin, AttemptLimiter? attempts = null)
+    /// <param name="keptForThisWallet">Whatever else the device keeps FOR this wallet
+    /// (<see cref="IForgottenWithWallet"/>): its app-lock PIN, and the guessing count that guarded
+    /// that PIN and the wallet's phrase. The count was the part left behind (bug-bounty report
+    /// 2026-11-30): the next wallet made on the device started inside the last one's wait, and
+    /// further up its ladder. Any number of them, so the next such thing is passed in here and
+    /// this method does not change.</param>
+    public async Task ForgetDeviceWalletAsync(params IForgottenWithWallet?[]? keptForThisWallet)
     {
         await ResetAsync();
-        pin?.Clear();
-        attempts?.Reset();
+        foreach (var kept in keptForThisWallet ?? [])
+            kept?.ForgetWithWallet();
     }
 
     /// <summary>Reveals the next fresh receive address (rotation). See
@@ -783,7 +798,7 @@ public sealed class LiteWalletService : IWalletUtxoSource
         int maxCoins, CancellationToken ct) =>
         await _readPath.ProveSpendableAsync(
             (await GetAllUtxosAsync(ct)).Where(u => filter == null || filter(u)), needSatoshis, maxCoins, ct,
-            LiteTxSize.InputBudget);
+            new TransactionRoom());
 
     /// <summary>
     /// What "send everything" can move in one transaction right now, and what would stay for the
@@ -931,7 +946,7 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// A payment that arrived after the review used to be swept out with the rest, so more moved
     /// than the figure approved (bug-bounty report 2026-11-30). The check is on the very coins about
     /// to be signed, so there is no gap between it and the send.</param>
-    public async Task<LiteSendResult> SendMaxAsync(string destinationAddress, CancellationToken ct = default, long? reviewedSatoshis = null)
+    public async Task<LiteSendResult> SendMaxAsync(string destinationAddress, long? reviewedSatoshis = null, CancellationToken ct = default)
     {
         if (NotAnAddress(destinationAddress) is string notAnAddress) return new LiteSendResult(false, null, notAnAddress);
         var pick = await SelectProvenCoinsAsync(needSatoshis: null, filter: null, int.MaxValue, ct);

@@ -23,9 +23,14 @@ public static class LiteClientInfo
     /// 2026-09-15; this build carries the lite fork rules — PqInputVerifier + BQ receive/send gated
     /// on BlazecoinChain.PqSigActivationHeight). A build that does NOT ship a fork's rules must not
     /// list it, or the Stopped state could never fire for exactly the client it exists to warn.
+    /// timelocks (Fork 3a, H_T = 4,750,000 chosen 2026-12-08: CLTV, strict DER and CSV in consensus, plus
+    /// minimal pushes in post-quantum spends) asks nothing of a light wallet: it builds no timelock
+    /// scripts, its sequences set the BIP68 disable bit, and its post-quantum signer already writes minimal
+    /// pushes. It is listed so that the signed announcement of that fork does not stop this build's sends;
+    /// it must ship BEFORE the announcement is signed (node repo ATOMIC_SWAPS.md s5).
     /// </summary>
     public static IReadOnlySet<string> SupportedForks { get; } =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "phoenix413", "pqsig" };
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "phoenix413", "pqsig", "timelocks" };
 
     /// <summary>The running build's version (e.g. <c>2.0.5</c>): the value set by the head, else
     /// the loaded UI assembly's informational version, else Lite.Core's own.</summary>

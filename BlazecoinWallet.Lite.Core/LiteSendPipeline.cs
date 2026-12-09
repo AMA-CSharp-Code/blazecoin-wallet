@@ -114,22 +114,19 @@ internal sealed class LiteSendPipeline
             // One gateway's word and nobody to back it: that gateway may have kept the
             // transaction instead of relaying it — or claimed "already known" about one that was
             // never broadcast. Hand it to network nodes directly as well: harmless when it is
-            // already out there, decisive when it is not. And the answer COUNTS (bug-bounty report
-            // 2026-11-09: it was thrown away, so the receipt read "Sent!" on that one gateway's
-            // word even when no node took the transaction): unless a node accepted it from us,
-            // the receipt says the delivery is unconfirmed. Where there is no direct push at all
-            // (the web wallet has no raw sockets) a lone gateway is always unconfirmed.
-            var unconfirmed = false;
-            if (relay.Uncorroborated)
+            // already out there, and it is what delivers the transaction when the gateway did not.
+            // But the push proves nothing for the RECEIPT (bug-bounty report 2026-12-03): a node
+            // that answers after reading the transaction has read it, not accepted it — a node
+            // drops a transaction it will not take without a word. So a lone gateway's send is
+            // ALWAYS a receipt marked unconfirmed, whatever the push returned; the history and
+            // the explorer are what confirm it. (Before: unconfirmed only when no node "took" it,
+            // bug-bounty report 2026-11-09.)
+            var unconfirmed = relay.Uncorroborated;
+            if (relay.Uncorroborated && _p2p != null)
             {
-                string? acceptedBy = null;
-                if (_p2p != null)
-                {
-                    try { acceptedBy = await _p2p.TryBroadcastAsync(signed.Hex, _p2pNodes, ct: ct); }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch { /* nobody took it — which is exactly what the receipt will say */ }
-                }
-                unconfirmed = acceptedBy == null;
+                try { await _p2p.TryBroadcastAsync(signed.Hex, _p2pNodes, ct: ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { /* delivery help only — the receipt does not depend on it */ }
             }
             _sessionSentTxIds.TryAdd(signed.TxId, 0);
             await NoteChangeUsedAsync();

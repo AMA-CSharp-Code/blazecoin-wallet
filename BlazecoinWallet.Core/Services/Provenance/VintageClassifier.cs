@@ -25,6 +25,10 @@ public enum VintageKind
     /// BQ (P2PQH, ML-DSA-44) address, ~7 h after the PQ hard fork at H_Q = 4,250,000.
     /// "Quantum Epoch."</summary>
     QuantumEpoch,
+    /// <summary>Block 4,750,000 — the first block validated under the Fork 3a "Timelocks" rules
+    /// (CLTV, strict DER and CSV in consensus; the prerequisites for atomic swaps), the fork height
+    /// H_T chosen 2026-12-08. "Atomic Age."</summary>
+    AtomicAge,
 }
 
 /// <summary>
@@ -46,6 +50,7 @@ public static class VintageClassifier
     public const long FirstV2Height = 4_113_625;
     public const long Phoenix413Height = 4_194_001;
     public const long QuantumEpochHeight = 4_250_880;
+    public const long AtomicAgeHeight = 4_750_000;
     public const long HalvingIntervalBlocks = 1_051_200;
     public const long MilestoneIntervalBlocks = 500_000;
     public const long RepdigitIntervalBlocks = 1_111_111;
@@ -62,6 +67,7 @@ public static class VintageClassifier
         if (height == PiBlockHeight) return new(VintageKind.PiBlock, "pi-block", "The Pi Block");
         if (height == Phoenix413Height) return new(VintageKind.Phoenix413, "phoenix-413", "Phoenix-413 — The Rekindling");
         if (height == QuantumEpochHeight) return new(VintageKind.QuantumEpoch, "quantum-epoch", "Quantum Epoch");
+        if (height == AtomicAgeHeight) return new(VintageKind.AtomicAge, "atomic-age", "Atomic Age");
 
         if (height > 0 && height % RepdigitIntervalBlocks == 0)
         {

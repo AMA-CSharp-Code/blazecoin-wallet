@@ -22,6 +22,7 @@ public class VintageClassifierTests
     [InlineData(4_113_625, 2026, 6, 5, VintageKind.FirstV2, "first-v2")]
     [InlineData(4_194_001, 2026, 8, 26, VintageKind.Phoenix413, "phoenix-413")]
     [InlineData(4_250_880, 2026, 9, 16, VintageKind.QuantumEpoch, "quantum-epoch")]
+    [InlineData(4_750_000, 2027, 3, 6, VintageKind.AtomicAge, "atomic-age")]
     [InlineData(1_051_200, 2015, 8, 14, VintageKind.Halving, "halving-1")]
     [InlineData(3_153_600, 2022, 1, 17, VintageKind.Halving, "halving-3")]
     [InlineData(500_000, 2014, 11, 25, VintageKind.Milestone, "block-500000")]

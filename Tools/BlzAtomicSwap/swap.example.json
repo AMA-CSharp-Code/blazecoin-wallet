@@ -1,0 +1,27 @@
+{
+  "journal": "C:/BlazecoinSwaps/journal",
+  "policy": { "initiatorLockSeconds": 172800, "participantLockSeconds": 86400, "marginSeconds": 43200 },
+  "chains": [
+    {
+      "name": "BLZ",
+      "rpcUrl": "http://127.0.0.1:18443",
+      "cookieFile": "C:/path/to/datadir/regtest/.cookie",
+      "wallet": "swap",
+      "blockSpacingSeconds": 30,
+      "minConfirmations": 20,
+      "spendFeeSatoshis": 10000,
+      "claimSafetyBlocks": 240
+    },
+    {
+      "name": "LTC",
+      "rpcUrl": "http://127.0.0.1:19443",
+      "user": "rpcuser",
+      "password": "set-me",
+      "wallet": "swap",
+      "blockSpacingSeconds": 150,
+      "minConfirmations": 6,
+      "spendFeeSatoshis": 10000,
+      "claimSafetyBlocks": 48
+    }
+  ]
+}

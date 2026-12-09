@@ -185,6 +185,8 @@ public class ForkBannerTests
         // the activation constant is the fork height chosen 2026-09-15.
         Assert.True(LiteClientInfo.SupportedForks.Contains("pqsig"));
         Assert.Equal(4_250_000L, BlazecoinChain.PqSigActivationHeight);
+        // Fork 3a asks nothing of a light wallet; it is listed so its signed announcement does not stop sends.
+        Assert.True(LiteClientInfo.SupportedForks.Contains("timelocks"));
     }
 
     [Fact]
