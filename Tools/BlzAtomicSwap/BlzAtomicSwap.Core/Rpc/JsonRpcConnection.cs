@@ -26,9 +26,18 @@ public sealed class JsonRpcConnection(HttpClient http, RpcSettings settings)
     public Task<JsonNode?> CallAsync(string method, JsonArray parameters, CancellationToken ct) =>
         PostAsync(settings.Url, method, parameters, ct);
 
+    /// <summary>
+    /// The wallet name that means "the node's only wallet". Nodes from before named wallets
+    /// (Bitcoin Core 0.14 code bases such as Dogecoin Core 1.14) have one wallet and no
+    /// <c>/wallet/&lt;name&gt;</c> address: its calls go to the node's own address.
+    /// </summary>
+    public const string OnlyWallet = "*";
+
     /// <summary>A call to one of the node's wallets.</summary>
     public Task<JsonNode?> CallWalletAsync(string wallet, string method, JsonArray parameters, CancellationToken ct) =>
-        PostAsync($"{settings.Url.TrimEnd('/')}/wallet/{Uri.EscapeDataString(wallet)}", method, parameters, ct);
+        wallet == OnlyWallet
+            ? PostAsync(settings.Url, method, parameters, ct)
+            : PostAsync($"{settings.Url.TrimEnd('/')}/wallet/{Uri.EscapeDataString(wallet)}", method, parameters, ct);
 
     private async Task<JsonNode?> PostAsync(string url, string method, JsonArray parameters, CancellationToken ct)
     {

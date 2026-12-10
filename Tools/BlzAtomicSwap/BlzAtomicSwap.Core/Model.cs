@@ -10,6 +10,9 @@ public sealed record ChainProfile(string Name, int BlockSpacingSeconds, int MinC
 {
     public static ChainProfile Blazecoin { get; } = new("BLZ", 30, 20, 10_000, 240);
     public static ChainProfile Litecoin { get; } = new("LTC", 150, 6, 10_000, 48);
+    public static ChainProfile Bitcoin { get; } = new("BTC", 600, 2, 10_000, 12);
+    /// <summary>Dogecoin's relay fee is far higher per byte than Bitcoin's: a claim or refund pays 0.01 DOGE.</summary>
+    public static ChainProfile Dogecoin { get; } = new("DOGE", 60, 20, 1_000_000, 120);
 
     public long BlocksFor(int seconds) => (seconds + BlockSpacingSeconds - 1) / BlockSpacingSeconds;
 }

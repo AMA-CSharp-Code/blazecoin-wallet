@@ -114,8 +114,12 @@ public class TimelockRuleTests
     // Litecoin Core 0.21: no getdeploymentinfo, the same table under getblockchaininfo.softforks.
     [InlineData("""{"chain":"regtest","softforks":{"bip65":{"type":"buried","active":true,"height":1351}}}""", true)]
     [InlineData("""{"chain":"regtest","softforks":{"bip65":{"type":"buried","active":false,"height":1351}}}""", false)]
-    // Older still: softforks as a list. Not a form we read, so a no.
-    [InlineData("""{"chain":"main","softforks":[{"id":"bip65","version":4,"reject":{"status":true}}]}""", false)]
+    // Older still (Dogecoin Core 1.14): softforks as a list; "reject" says blocks without the rule are refused.
+    [InlineData("""{"chain":"regtest","softforks":[{"id":"bip34","version":2,"reject":{"status":true}},{"id":"bip65","version":4,"reject":{"status":true}}]}""", true)]
+    [InlineData("""{"chain":"regtest","softforks":[{"id":"bip34","version":2,"reject":{"status":true}},{"id":"bip65","version":4,"reject":{"status":false}}]}""", false)]
+    [InlineData("""{"chain":"regtest","softforks":[{"id":"bip66","version":3,"reject":{"status":true}}]}""", false)]
+    [InlineData("""{"chain":"regtest","softforks":[{"id":"bip65","version":4,"enforce":{"status":true}}]}""", false)]
+    [InlineData("""{"chain":"regtest","softforks":["bip65", 4, null]}""", false)]
     [InlineData("""{"chain":"main"}""", false)]
     public async Task An_older_node_is_asked_through_getblockchaininfo(string answer, bool expected)
     {

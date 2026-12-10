@@ -14,9 +14,38 @@ It swaps coins between two Bitcoin-family chains with a hash-time-locked contrac
 Decred `atomicswap` script). Signatures are classical ECDSA, as on every other chain: a swap
 contract is not post-quantum.
 
-**Status (2026-12-09): a proof, not a product.** Proven on regtest nodes: between two Blazecoin
-chains, and between Blazecoin and Litecoin (Litecoin Core 0.21.5.8) in both directions. Not yet
-on any public network, and not part of the wallet.
+**Status (2026-12-09): a proof, not a product.** Proven on regtest nodes, in both directions each:
+
+| Blazecoin against | Node tested | Full swap | Early refund refused, refund after the lock |
+|---|---|---|---|
+| Blazecoin (a second chain) | a 2.2.0 build | yes | yes |
+| Litecoin | Litecoin Core 0.21.5.8 | yes | yes |
+| Bitcoin | Bitcoin Core 31.1 | yes | yes |
+| Dogecoin | Dogecoin Core 1.14.9 | yes | yes |
+| Pepecoin | 1.1.0 | yes | yes |
+| Bellscoin | 3.1.1-rc2 | yes | yes |
+| Dingocoin | 1.18.2.0 | yes | yes |
+| Dogmcoin | 1.14.7.1 | yes | yes |
+| Mydogecoin | 1.14.9.2 | yes | yes |
+| Dogecoin2 | 0.0.7 | yes | yes |
+| Cyberyen | 0.21.7 | yes | yes |
+| Flopcoin | 2.0.0.0 | yes | yes |
+| Bit | 4.0.0.0 | yes | yes |
+| TrumPOW | 1.2.2 | yes | yes |
+
+The ten from Pepecoin down were run with no code written for them: the any-coin test starts the
+coin's daemon and asks it what kind of node it is (see Tests). For those the refund column was
+run on the coin's own chain.
+
+Tried and not testable on regtest (2026-12-09), which says nothing either way about the real chain:
+Luckycoin, Junkcoin, Boska and BBQCoin (their regtest keeps real difficulty, about two minutes a
+block); Canada eCoin, Sexcoin and Worldcoin (the daemon fails an assertion when started on
+regtest); NewYorkCoin (no answer on regtest); Bonk and Marscoin (regtest cannot mine its first
+block); Meowcoin (regtest stops accepting blocks at 180); Soqucoin (a duplicated field in its
+node's answer, and it has no P2SH addresses). Earthcoin, Craftcoin and Shibacoin publish only a
+graphical wallet.
+
+Not yet on any public network, and not part of the wallet.
 
 ## The parts (one job each)
 
@@ -93,7 +122,9 @@ dotnet test Tools/BlzAtomicSwap/BlzAtomicSwap.Tests
   `blazecoind.exe` that has the timelock rules (a 2.2.0 build): a full swap between two Blazecoin regtest
   chains; an early refund the node refuses; a refund after the lock made from the journal alone.
   With `LTC_SWAP_REGTEST_DAEMON` also naming a `litecoind.exe`: the same swap and the same
-  refund between Blazecoin and Litecoin, each way round. Skipped when the variables are not set.
+  refund between Blazecoin and Litecoin, each way round. `BTC_SWAP_REGTEST_DAEMON` (a
+  `bitcoind.exe`) and `DOGE_SWAP_REGTEST_DAEMON` (a `dogecoind.exe`) do the same for Bitcoin and
+  Dogecoin. Skipped when the variables are not set. All four together take about six minutes.
 
 What Litecoin needed (Litecoin Core 0.21 is a Bitcoin Core 0.21 code base):
 
@@ -102,6 +133,30 @@ What Litecoin needed (Litecoin Core 0.21 is a Bitcoin Core 0.21 code base):
 - Its regtest stops at block 432 until a transaction pegs coins into MWEB, and
   CHECKLOCKTIMEVERIFY is a block rule only from block 1,351. The test set-up does both, so a
   refund is refused there by consensus and not only by the mempool's policy.
+
+**Any other coin.** Set `SWAP_REGTEST_COIN_DAEMON` to its daemon and `SWAP_REGTEST_COIN_NAME` to
+a name for it (with `BLZ_SWAP_REGTEST_DAEMON`), and run the `AnyCoinRegtestTests`. Nothing about
+the coin is written in the tests. The daemon is started on regtest and asked: named wallets or one
+unnamed wallet; `generatetoaddress` or `generate`; its relay fee, from which the funding fee, the
+claim fee and the amount swapped are set; whether it is a Litecoin-style chain that needs an MWEB
+peg-in; and it is mined until it reports CHECKLOCKTIMEVERIFY as a block rule. A coin passes when
+a swap completes in both directions and, on its own chain, an early refund is refused and the
+refund after the lock is made from the journal alone.
+
+What Bitcoin needed: nothing. Bitcoin Core 31.1 answers every call the tool makes.
+
+What Dogecoin needed (Dogecoin Core 1.14 is a Bitcoin Core 0.14 code base). Each is tried the
+current way first, and the older way is used when the node says it does not know the call:
+
+- One unnamed wallet: set `"wallet": "*"` in `swap.json`.
+- `signrawtransaction` and `validateaddress` stand in for `signrawtransactionwithwallet` and
+  `getaddressinfo`; `createrawtransaction` takes its outputs as one object.
+- It reports the timelock rule in an older shape (a list with `reject`), which the tool reads.
+- It cannot give a block with its transactions in full, so each is read by id: the node must run
+  with `txindex=1`. A transaction it cannot give is an error, never skipped.
+- Its regtest makes CHECKLOCKTIMEVERIFY a block rule at block 1,351, like Litecoin's.
+- Fees: its relay fee is 0.001 DOGE per 1,000 bytes. The tests pay 0.01 DOGE for a claim or a
+  refund (`spendFeeSatoshis` 1000000) and 0.01 DOGE per 1,000 bytes to fund (`fundingFeeRate` 1000).
 
 ## Command line
 
@@ -120,7 +175,7 @@ different message for the same swap is refused. When the tool prints
 `send to the other side: blzswap1:...`, that word is what the other side must `deliver`.
 
 `swap.json` (see `swap.example.json`): a journal folder, and for each chain its node (`rpcUrl`,
-`cookieFile` or `user`/`password`, `wallet`) and its numbers (`blockSpacingSeconds`,
+`cookieFile` or `user`/`password`, `wallet`, or `"*"` for a node with one unnamed wallet) and its numbers (`blockSpacingSeconds`,
 `minConfirmations`, `spendFeeSatoshis`, `claimSafetyBlocks`).
 
 Exit codes: 0 done, 1 could not do it (one line on the error stream says why), 2 not a command.

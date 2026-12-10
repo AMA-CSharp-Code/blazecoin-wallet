@@ -22,6 +22,8 @@ public sealed class RpcChainClient(JsonRpcConnection rpc) : IChainClient
     private readonly Dictionary<string, long> _scannedTo = [];
     /// <summary>False once the node has said it has no <c>gettxspendingprevout</c> (nodes older than Bitcoin Core 24, such as Litecoin Core 0.21).</summary>
     private bool _hasSpendingPrevout = true;
+    /// <summary>False once the node has refused <c>getblock</c> with transactions in full (nodes older than Bitcoin Core 0.16, such as Dogecoin Core 1.14).</summary>
+    private bool _hasFullBlocks = true;
 
     public async Task<long> GetHeightAsync(CancellationToken ct = default) =>
         (await rpc.CallAsync("getblockcount", [], ct))!.GetValue<long>();
@@ -38,13 +40,21 @@ public sealed class RpcChainClient(JsonRpcConnection rpc) : IChainClient
             // Nodes older than Bitcoin Core 23 (Litecoin Core 0.21) list the same under getblockchaininfo.
             deployments = (await rpc.CallAsync("getblockchaininfo", [], ct) as JsonObject)?["softforks"];
         }
-        // BIP65 is CHECKLOCKTIMEVERIFY. "active" is for the next block. Anything in another shape is a no.
-        return deployments is JsonObject table
-            && table["bip65"] is JsonObject bip65
-            && bip65["active"] is JsonValue active
-            && active.TryGetValue<bool>(out var yes)
-            && yes;
+        // BIP65 is CHECKLOCKTIMEVERIFY. Anything in a shape not listed here is a no.
+        return deployments switch
+        {
+            // Bitcoin Core 0.19 and later: a table by name; "active" is for the next block.
+            JsonObject table => table["bip65"] is JsonObject bip65 && IsTrue(bip65["active"]),
+            // Before that (Dogecoin Core 1.14): a list; "reject" says blocks without the rule are refused.
+            JsonArray list => list.Any(entry =>
+                entry is JsonObject fork
+                && fork["id"] is JsonValue id && id.TryGetValue<string>(out var name) && name == "bip65"
+                && fork["reject"] is JsonObject reject && IsTrue(reject["status"])),
+            _ => false,
+        };
     }
+
+    private static bool IsTrue(JsonNode? node) => node is JsonValue value && value.TryGetValue<bool>(out var yes) && yes;
 
     public async Task<LegView> ObserveAsync(string txId, int vout, long scanFromHeight, CancellationToken ct = default)
     {
@@ -122,13 +132,49 @@ public sealed class RpcChainClient(JsonRpcConnection rpc) : IChainClient
         for (var h = Math.Max(Math.Max(scanFromHeight, _scannedTo.GetValueOrDefault(key)), 0); h <= tip; h++)
         {
             var hash = (string)(await rpc.CallAsync("getblockhash", [h], ct))!;
-            var block = await rpc.CallAsync("getblock", [hash, 2], ct);
-            foreach (var tx in block!["tx"]!.AsArray())
+            foreach (var tx in await TransactionsOfBlockAsync(hash, ct))
                 foreach (var input in tx!["vin"]!.AsArray())
                     if ((string?)input!["txid"] == txId && (int?)input["vout"] == vout)
                         return new SpendView((string)tx["txid"]!, (string)tx["hex"]!, (int)(tip - h + 1));
         }
         _scannedTo[key] = Math.Max(scanFromHeight, tip - RescanDepth);
         return null;
+    }
+
+    /// <summary>
+    /// A block's transactions, decoded. Current nodes give them with the block. Older ones
+    /// (Dogecoin Core 1.14) give only the ids, and each transaction is then read by id, which
+    /// needs the node's transaction index (<c>txindex=1</c>). A transaction the node cannot give
+    /// is an error, never skipped: a skipped one could be the spend being looked for.
+    /// </summary>
+    private async Task<IEnumerable<JsonNode?>> TransactionsOfBlockAsync(string hash, CancellationToken ct)
+    {
+        if (_hasFullBlocks)
+        {
+            try
+            {
+                return (await rpc.CallAsync("getblock", [hash, 2], ct))!["tx"]!.AsArray();
+            }
+            catch (RpcException e) when (e.Message.Contains("boolean", StringComparison.OrdinalIgnoreCase))
+            {
+                // The second argument is a yes/no on this node: it has no "transactions in full".
+                _hasFullBlocks = false;
+            }
+        }
+
+        var transactions = new List<JsonNode?>();
+        foreach (var id in (await rpc.CallAsync("getblock", [hash, true], ct))!["tx"]!.AsArray())
+        {
+            try
+            {
+                transactions.Add(await rpc.CallAsync("getrawtransaction", [(string)id!, true], ct));
+            }
+            catch (RpcException e)
+            {
+                throw new InvalidOperationException(
+                    $"This node cannot give transaction {(string)id!} of block {hash} ({e.Message}). A node this old needs txindex=1 to be read for swaps.", e);
+            }
+        }
+        return transactions;
     }
 }
