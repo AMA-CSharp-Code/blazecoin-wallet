@@ -171,42 +171,67 @@ internal sealed class ChainCheckQueue : IDisposable
         _lifetime.Dispose();
     }
 
-    private Task<Outcome> RunAsync(Item item, CancellationToken lifetime) =>
-        _running.GetOrAdd(item.Key, _ => ExecuteAsync(item, lifetime));
-
-    private async Task<Outcome> ExecuteAsync(Item item, CancellationToken lifetime)
+    /// <summary>
+    /// The check of this claim that is in flight, started now if there is none. The entry is put
+    /// in the table BEFORE the check starts and taken out by the check itself when it ends.
+    /// <para>It used to be <c>GetOrAdd(key, _ => ExecuteAsync(...))</c>, which starts the check
+    /// first and stores it second. A check that finished in between (a fast one, on a machine with
+    /// one processor to share: a phone, a CI runner) removed nothing, and was then stored already
+    /// finished. It stayed in the table for good: the claim was never checked again, so a coin
+    /// whose first proof failed stayed unverified whatever its back-off said, and
+    /// <see cref="WhenIdleAsync"/> never returned. Found 2026-12-14 from a test run that hung on
+    /// GitHub's runners and nowhere else.</para>
+    /// </summary>
+    private Task<Outcome> RunAsync(Item item, CancellationToken lifetime)
     {
-        await Task.Yield();   // never run a check on the caller's stack inside GetOrAdd
-        Outcome outcome;
+        var mine = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inFlight = _running.GetOrAdd(item.Key, mine.Task);
+        if (!ReferenceEquals(inFlight, mine.Task)) return inFlight;   // somebody's check of this claim is running: share it
+
+        _ = ExecuteAsync(item, lifetime, mine);
+        return mine.Task;
+    }
+
+    private async Task ExecuteAsync(Item item, CancellationToken lifetime, TaskCompletionSource<Outcome> mine)
+    {
+        var outcome = new Outcome(false, 0, "Cancelled.");
         try
         {
-            outcome = await item.Check(lifetime);
-        }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
-        {
-            _running.TryRemove(item.Key, out _);
-            return new Outcome(false, 0, "Cancelled.");
-        }
-        catch (Exception ex)
-        {
-            outcome = new Outcome(false, 0, ex.Message);
-        }
+            await Task.Yield();   // never run a check on the caller's stack
+            try
+            {
+                outcome = await item.Check(lifetime);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                outcome = new Outcome(false, 0, ex.Message);
+            }
 
-        if (!lifetime.IsCancellationRequested)
-        {
-            if (outcome.Ok)
+            if (!lifetime.IsCancellationRequested)
             {
-                _verified[item.Key] = outcome.Value;
-                _failed.TryRemove(item.Key, out _);
-            }
-            else
-            {
-                var attempts = (_failed.TryGetValue(item.Key, out var prior) ? prior.Attempts : 0) + 1;
-                _failed[item.Key] = new Failure(attempts, Clock() + BackOff(attempts), outcome.Error);
+                if (outcome.Ok)
+                {
+                    _verified[item.Key] = outcome.Value;
+                    _failed.TryRemove(item.Key, out _);
+                }
+                else
+                {
+                    var attempts = (_failed.TryGetValue(item.Key, out var prior) ? prior.Attempts : 0) + 1;
+                    _failed[item.Key] = new Failure(attempts, Clock() + BackOff(attempts), outcome.Error);
+                }
             }
         }
-        _running.TryRemove(item.Key, out _);
-        return outcome;
+        finally
+        {
+            // Out of the table first (this entry and no other), then the answer: whoever is woken by
+            // the answer finds the claim free to be checked again.
+            _running.TryRemove(new KeyValuePair<string, Task<Outcome>>(item.Key, mine.Task));
+            mine.TrySetResult(outcome);
+        }
     }
 
     /// <summary>10 s, 20 s, 40 s … capped at 10 minutes.</summary>

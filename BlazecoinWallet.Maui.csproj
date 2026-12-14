@@ -125,6 +125,13 @@
     </ItemGroup>
 
     <ItemGroup>
+        <!-- global.json pins the SDK that builds this repository. It is build tooling, not part of
+             the app: the Razor SDK would otherwise pack every root-level .json as content. -->
+        <Content Remove="global.json" />
+        <None Remove="global.json" />
+    </ItemGroup>
+
+    <ItemGroup>
         <!-- Skin art ships as WebP (q82, 512x512 — ~97% smaller than the PNG masters).
              The PNG originals are kept in the repo as lossless source but excluded from
              the build output / app package so the shipped app is ~44 MB, not ~1.6 GB.
