@@ -48,6 +48,7 @@ public static class SwapComposition
             new ShowCommand(services.Journal, output),
             new ResumeCommand(services.Engine, output),
             new RaiseFeeCommand(services.Engine, printer),
+            new AbandonCommand(services.Engine, printer),
         ];
     }
 }

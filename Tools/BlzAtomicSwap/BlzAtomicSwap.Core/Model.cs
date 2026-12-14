@@ -118,6 +118,14 @@ public sealed record SwapRecord
     /// only thing left to do with the claim is to keep sending it.
     /// </summary>
     public bool SecretMayBePublic { get; init; }
+    /// <summary>
+    /// True from the moment our funding transaction may have left this machine: written BEFORE the
+    /// first attempt to send it, and taken back only when the node refused that first attempt
+    /// outright (it then never had it). While it is false our coins have gone nowhere, and the swap
+    /// can simply be abandoned and the coins reserved for it given back to the wallet. Once true
+    /// the contract may be on the chain, and the only ways out are the claim and the refund.
+    /// </summary>
+    public bool FundingMayHaveLeft { get; init; }
     public SwapStep Step { get; init; }
     public SwapOutcome Outcome { get; init; }
     /// <summary>Set when the tool has stopped acting on this swap and a person must look.</summary>

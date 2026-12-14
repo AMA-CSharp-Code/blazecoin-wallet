@@ -204,7 +204,12 @@ blzatomicswap --config swap.json run                           (keep every open 
 blzatomicswap --config swap.json advance <swap id>             (or one push at a time)
 blzatomicswap --config swap.json list | show <swap id> | resume <swap id>
 blzatomicswap --config swap.json raise-fee <swap id> <satoshis>   (sign a waiting claim or refund again with a higher fee)
+blzatomicswap --config swap.json abandon <swap id>                (give up a swap that has sent nothing; frees its coins)
 ```
+
+`abandon` works only while the swap's funding transaction has never left this machine (the
+journal records the first attempt to send it before it is made). After that the contract may be
+on the chain, and the swap ends with a claim or with its refund.
 
 `raise-fee` sends nothing itself: `advance` or `run` then sends the new transaction, in place of
 the old one if that is still unconfirmed. Claims and refunds signal that they may be replaced
@@ -239,6 +244,7 @@ Exit codes: 0 done, 1 could not do it (one line on the error stream says why), 2
   Bitcoin, a few minutes on Blazecoin). The margin must be longer than that lag.
 - Two copies of the tool started within the same instant on a proposal are held apart by lock
   files; two machines sharing one journal folder over a network drive are not.
-- Releasing the wallet's coin lock when a swap is abandoned after its funding transaction was
-  signed but before it is sent (the node forgets the lock on restart). When the signing itself
-  fails, the coins reserved for it are released at once.
+- If the tool stops in the instant between the wallet signing a funding transaction and the
+  journal recording it, the coins stay reserved in the wallet until its node restarts. Every
+  other case is covered: a signing that fails releases them at once, and `abandon` releases
+  them for a swap that is given up before its funding is sent.

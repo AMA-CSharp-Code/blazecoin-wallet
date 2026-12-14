@@ -188,6 +188,17 @@ public sealed class FakeChain(int spacingSeconds = 30, long? startTime = null) :
         return Task.FromResult(tx.ToHex());
     }
 
+    /// <summary>Funding transactions whose coins were given back to the wallet.</summary>
+    public List<string> FundingsReleased { get; } = [];
+    /// <summary>When true the wallet cannot be reached for a release.</summary>
+    public bool ReleaseFails { get; set; }
+    public Task<bool> ReleaseFundingAsync(string rawTxHex, CancellationToken ct = default)
+    {
+        if (ReleaseFails) return Task.FromResult(false);
+        FundingsReleased.Add(rawTxHex);
+        return Task.FromResult(true);
+    }
+
     public Task<string> NewPayoutScriptAsync(CancellationToken ct = default) =>
         Task.FromResult(Encoders.Hex.EncodeData(new Key().PubKey.Hash.ScriptPubKey.ToBytes()));
 }

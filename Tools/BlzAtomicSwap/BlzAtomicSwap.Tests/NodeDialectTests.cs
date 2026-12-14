@@ -474,6 +474,19 @@ public class NodeDialectTests
         Assert.True(unlock.Parameters[0]!.GetValue<bool>());
     }
 
+    [Fact]
+    public async Task Coins_reserved_for_a_funding_that_will_not_be_sent_are_released_on_request_and_a_node_that_is_gone_is_a_plain_no()
+    {
+        var node = WalletNode();
+        var wallet = new RpcFundingWallet(Connect(node), "swap");
+
+        Assert.True(await wallet.ReleaseFundingAsync("0200funded"));
+        AssertReleased(node);
+
+        var gone = WalletNode(over: c => new HttpRequestException("connection refused"));
+        Assert.False(await new RpcFundingWallet(Connect(gone), "swap").ReleaseFundingAsync("0200funded"));
+    }
+
     // ---------------------------------------------------------------- one definition of each code
 
     [Fact]

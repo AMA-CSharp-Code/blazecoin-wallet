@@ -287,6 +287,151 @@ public class HardeningTests
         public void Error(string text) => errors.Add(text);
     }
 
+    // ---------------------------------------------------------------- giving up a swap that has sent nothing
+
+    [Fact]
+    public async Task A_swap_whose_funding_is_signed_but_never_sent_is_abandoned_and_its_coins_given_back()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);   // signed and written down; not sent
+        Assert.Equal(SwapStep.FundingPrepared, w.Alice.Record(id).Step);
+        Assert.False(w.Alice.Record(id).FundingMayHaveLeft);
+        var funding = w.Alice.Record(id).Ours.FundingTxHex!;
+
+        var report = await w.Alice.Engine.AbandonAsync(id);
+
+        Assert.Contains("back in the wallet", report.What);
+        Assert.Equal(funding, Assert.Single(w.A.FundingsReleased));
+        Assert.Equal((SwapStep.Completed, SwapOutcome.Abandoned), (w.Alice.Record(id).Step, w.Alice.Record(id).Outcome));
+        Assert.Empty(w.A.Accepted);
+        // It is over: further steps do nothing, and it cannot be abandoned twice.
+        Assert.True((await w.Alice.Engine.AdvanceAsync(id)).Resting);
+        Assert.Equal(0, w.A.BroadcastCalls);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => w.Alice.Engine.AbandonAsync(id));
+    }
+
+    [Fact]
+    public async Task A_swap_still_being_agreed_is_abandoned_with_nothing_to_give_back()
+    {
+        using var w = new SwapWorld();
+        var proposal = await w.Alice.Negotiator.ProposeAsync("BLZ", SwapWorld.GiveSat, "LTC", SwapWorld.GetSat);
+
+        var report = await w.Alice.Engine.AbandonAsync(proposal.SwapId);
+
+        Assert.Equal(SwapOutcome.Abandoned, w.Alice.Record(proposal.SwapId).Outcome);
+        Assert.DoesNotContain("wallet", report.What);
+        Assert.Empty(w.A.FundingsReleased);
+    }
+
+    [Theory]
+    [InlineData(Fault.None)]
+    [InlineData(Fault.LostAndNoAnswer)]
+    [InlineData(Fault.LandsButNoAnswer)]
+    public async Task Once_the_funding_may_have_left_the_swap_cannot_be_abandoned(Fault fault)
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+        w.A.Faults.Enqueue(fault);
+        await w.Alice.Engine.StepAsync(id);   // the first attempt to send it
+
+        Assert.True(w.Alice.Record(id).FundingMayHaveLeft);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => w.Alice.Engine.AbandonAsync(id));
+        Assert.Contains("may be on the network", error.Message);
+        Assert.True(w.Alice.Record(id).IsOpen);
+        Assert.Empty(w.A.FundingsReleased);
+    }
+
+    [Fact]
+    public async Task That_the_funding_may_have_left_is_written_down_before_it_is_sent()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+
+        // The write lands and the process dies before the send: on restart nobody can say it did not go.
+        w.Alice.Journal.DieAfterSave = w.Alice.Journal.Saves + 1;
+        await Assert.ThrowsAsync<SimulatedCrash>(() => w.Alice.Engine.StepAsync(id));
+        w.Alice.Restart();
+
+        Assert.True(w.Alice.Record(id).FundingMayHaveLeft);
+        Assert.Empty(w.A.Accepted);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => w.Alice.Engine.AbandonAsync(id));
+    }
+
+    [Fact]
+    public async Task A_funding_the_node_refuses_outright_never_left_so_the_swap_can_still_be_abandoned()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+        w.A.RefuseAll = true;
+        for (var i = 0; i < 5; i++) await w.Alice.Engine.StepAsync(id);   // refused until the swap is parked
+
+        Assert.NotNull(w.Alice.Record(id).ParkedReason);
+        Assert.False(w.Alice.Record(id).FundingMayHaveLeft);
+
+        await w.Alice.Engine.AbandonAsync(id);
+
+        Assert.Equal(SwapOutcome.Abandoned, w.Alice.Record(id).Outcome);
+        Assert.Null(w.Alice.Record(id).ParkedReason);
+        Assert.Single(w.A.FundingsReleased);
+    }
+
+    [Fact]
+    public async Task A_refusal_after_the_funding_was_once_taken_does_not_make_it_abandonable_again()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+        w.A.Faults.Enqueue(Fault.LostAndNoAnswer);   // the first attempt: no answer, so it may be out
+        await w.Alice.Engine.StepAsync(id);
+        w.A.RefuseAll = true;
+        await w.Alice.Engine.StepAsync(id);          // a later attempt is refused
+
+        Assert.True(w.Alice.Record(id).FundingMayHaveLeft);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => w.Alice.Engine.AbandonAsync(id));
+    }
+
+    [Fact]
+    public async Task If_the_wallet_cannot_be_reached_the_swap_is_still_closed_and_the_person_is_told_about_the_coins()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+        w.A.ReleaseFails = true;
+
+        var report = await w.Alice.Engine.AbandonAsync(id);
+
+        Assert.Equal(SwapOutcome.Abandoned, w.Alice.Record(id).Outcome);
+        Assert.Contains("could not be reached", report.What);
+        Assert.Contains("restarts", report.What);
+    }
+
+    [Fact]
+    public async Task The_command_line_abandons_a_swap_and_refuses_one_that_is_under_way()
+    {
+        using var w = new SwapWorld();
+        var id = await w.AgreeAsync();
+        await w.Alice.Engine.StepAsync(id);
+        var (said, errors) = (new List<string>(), new List<string>());
+        var output = new Capture(said, errors);
+        var services = SwapComposition.Build(new FileSwapJournal(w.Alice.Folder), w.Chains, SwapWorld.Policy);
+        var commandLine = new CommandLine(SwapComposition.Commands(services, output), output);
+
+        Assert.Equal(CommandLine.Ok, await commandLine.RunAsync(["abandon", id], default));
+        Assert.Contains("abandoned", Assert.Single(said));
+        Assert.Equal(CommandLine.Failed, await commandLine.RunAsync(["abandon", id], default));           // finished
+        Assert.Equal(CommandLine.Failed, await commandLine.RunAsync(["abandon", "no-such-swap"], default));
+        Assert.Equal(CommandLine.Misused, await commandLine.RunAsync(["abandon"], default));
+
+        var second = await w.AgreeAsync();
+        await w.Alice.Engine.AdvanceAsync(second);   // funded and sent
+        Assert.Equal(CommandLine.Failed, await commandLine.RunAsync(["abandon", second], default));
+        Assert.Contains(errors, e => e.Contains("may be on the network"));
+    }
+
     // ---------------------------------------------------------------- two accepts of one proposal
 
     [Fact]

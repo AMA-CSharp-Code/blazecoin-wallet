@@ -62,7 +62,13 @@ public sealed class BlazecoinAndRegtestTheoryAttribute : TheoryAttribute
 public sealed class RegtestNode : IAsyncDisposable
 {
     private readonly Process _process;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    /// <summary>
+    /// Five minutes, for the test's own calls to the node. Mining is the slow one: on a new regtest chain
+    /// Dogecoin2's node takes about 100 seconds over its first hundred blocks (under a second for every hundred
+    /// after, measured 2026-12-14), which at two minutes sometimes ran out and failed a swap test for no fault
+    /// of the tool's.
+    /// </summary>
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(300) };
     private readonly string _dataDir;
     /// <summary>"swap", or the only wallet of a node from before named wallets.</summary>
     private string _wallet;
@@ -464,6 +470,18 @@ public class RegtestSwapTests
         var chains = Chains(give.Access(giveProfile), get.Access(getProfile));
         var alice = new SwapEngine(journal, chains, new LocalKeySigner(), Policy);
         var aliceTalks = new SwapNegotiator(journal, chains, new LocalKeySigner());
+
+        // First, a swap given up before anything is sent: the node's wallet reserves coins for the
+        // signed funding transaction, and abandoning the swap must make the node let go of them.
+        var givenUp = await aliceTalks.ProposeAsync(giveProfile.Name, giveSat, getProfile.Name, getSat);
+        aliceTalks.Deliver(new SwapAcceptance(givenUp.SwapId, Encoders.Hex.EncodeData(new Key().PubKey.Hash.ToBytes())));
+        await alice.StepAsync(givenUp.SwapId);   // one step: the funding is signed and written down, not sent
+        Assert.Equal(SwapStep.FundingPrepared, journal.Load(givenUp.SwapId)!.Record.Step);
+        Assert.NotEmpty((await give.RpcAsync("listlockunspent"))!.AsArray());
+        var abandoned = await alice.AbandonAsync(givenUp.SwapId);
+        Assert.Contains("back in the wallet", abandoned.What);
+        Assert.Empty((await give.RpcAsync("listlockunspent"))!.AsArray());
+        Assert.Equal((SwapStep.Completed, SwapOutcome.Abandoned), (journal.Load(givenUp.SwapId)!.Record.Step, journal.Load(givenUp.SwapId)!.Record.Outcome));
 
         var proposal = await aliceTalks.ProposeAsync(giveProfile.Name, giveSat, getProfile.Name, getSat);
         aliceTalks.Deliver(new SwapAcceptance(proposal.SwapId, Encoders.Hex.EncodeData(new Key().PubKey.Hash.ToBytes())));

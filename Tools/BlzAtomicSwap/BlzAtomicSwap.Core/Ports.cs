@@ -48,6 +48,13 @@ public interface IFundingWallet
     /// </summary>
     Task<string> PrepareFundingAsync(string contractHex, long amountSat, CancellationToken ct = default);
 
+    /// <summary>
+    /// Gives back the coins <see cref="PrepareFundingAsync"/> locked for a funding transaction that
+    /// will never be sent. Never throws: if the wallet cannot be reached the coins stay locked
+    /// until its node restarts, and false is returned.
+    /// </summary>
+    Task<bool> ReleaseFundingAsync(string rawTxHex, CancellationToken ct = default);
+
     /// <summary>A fresh script of this wallet (hex) for a claim or refund to pay.</summary>
     Task<string> NewPayoutScriptAsync(CancellationToken ct = default);
 }
@@ -87,6 +94,12 @@ public interface ISwapEngine
     Task<StepReport> AdvanceAsync(string swapId, CancellationToken ct = default);
     /// <summary>Lets the tool act again on a swap it had parked.</summary>
     void Resume(string swapId);
+    /// <summary>
+    /// Gives up a swap whose funding transaction has never left this machine, and gives the coins
+    /// reserved for it back to the wallet. Refused once the funding may be on the network: from
+    /// there a swap ends by its claim or its refund.
+    /// </summary>
+    Task<StepReport> AbandonAsync(string swapId, CancellationToken ct = default);
     /// <summary>Signs the swap's waiting claim or refund again with a higher fee (satoshis); the next step sends it.</summary>
     Task<StepReport> RaiseFeeAsync(string swapId, long feeSat, CancellationToken ct = default);
 }

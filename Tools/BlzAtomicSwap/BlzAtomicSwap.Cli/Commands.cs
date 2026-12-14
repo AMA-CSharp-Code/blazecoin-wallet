@@ -174,6 +174,15 @@ public sealed class RaiseFeeCommand(ISwapEngine engine, StepReportPrinter printe
     }
 }
 
+public sealed class AbandonCommand(ISwapEngine engine, StepReportPrinter printer) : ICommand
+{
+    public string Name => "abandon";
+    public string Arguments => "<swap id>";
+    public string Help => "give up a swap that has sent nothing yet, and free the coins reserved for it";
+    public bool Accepts(int argumentCount) => argumentCount == 1;
+    public async Task RunAsync(IReadOnlyList<string> arguments, CancellationToken ct) => printer.Print(await engine.AbandonAsync(arguments[0], ct));
+}
+
 public sealed class ResumeCommand(ISwapEngine engine, IOutput output) : ICommand
 {
     public string Name => "resume";

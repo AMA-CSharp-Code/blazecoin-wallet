@@ -40,7 +40,7 @@ public sealed class RpcFundingWallet(JsonRpcConnection rpc, string wallet, decim
         }
         catch
         {
-            await ReleaseReservedCoinsAsync(funded);
+            await ReleaseFundingAsync(funded, CancellationToken.None);
             throw;
         }
     }
@@ -53,24 +53,27 @@ public sealed class RpcFundingWallet(JsonRpcConnection rpc, string wallet, decim
 
     /// <summary>
     /// Unlocks the coins <c>fundrawtransaction</c> reserved for a transaction that will not be sent.
-    /// Every input of the funded transaction is one of them: it was built with none. This never
-    /// throws: the caller is already reporting why the funding failed, and that is the error to
-    /// show. If the node cannot be reached the coins stay reserved until it restarts, as before.
+    /// Every input of the funding transaction is one of them: it was built with none. This never
+    /// throws: where it is called after a failure, that failure is the error to show. If the node
+    /// cannot be reached the coins stay reserved until it restarts, and the answer is false. It has
+    /// a time limit of its own, so a caller that has already given up does not stop it.
     /// </summary>
-    private async Task ReleaseReservedCoinsAsync(string fundedHex)
+    public async Task<bool> ReleaseFundingAsync(string rawTxHex, CancellationToken ct = default)
     {
         using var limit = new CancellationTokenSource(ReleaseLimit);
         try
         {
-            var decoded = await rpc.CallAsync("decoderawtransaction", [fundedHex], limit.Token);
+            var decoded = await rpc.CallAsync("decoderawtransaction", [rawTxHex], limit.Token);
             var coins = new JsonArray();
             foreach (var input in decoded!["vin"]!.AsArray())
                 coins.Add(new JsonObject { ["txid"] = (string)input!["txid"]!, ["vout"] = (int)input["vout"]! });
             if (coins.Count > 0)
                 await rpc.CallWalletAsync(wallet, "lockunspent", [true, coins], limit.Token);
+            return true;
         }
         catch (Exception e) when (e is RpcException or HttpRequestException or IOException or OperationCanceledException)
         {
+            return false;
         }
     }
 }

@@ -96,6 +96,34 @@ public sealed class SwapEngine : ISwapEngine
     }
 
     /// <summary>
+    /// Gives up a swap that has put nothing on any chain: one still being agreed, or one whose
+    /// funding transaction is signed and has never left this machine. The coins the wallet reserved
+    /// for it are given back, and the swap is closed as abandoned. Once the funding may have left
+    /// (<see cref="SwapRecord.FundingMayHaveLeft"/>) this is refused: the contract may be on the
+    /// chain, and closing the record would walk away from coins only its refund can bring back.
+    /// </summary>
+    public async Task<StepReport> AbandonAsync(string swapId, CancellationToken ct = default)
+    {
+        using var owned = _journal.Own(swapId);
+        var entry = _journal.LoadOpen(swapId);
+        var record = entry.Record;
+        var nothingSent = record.Step == SwapStep.Negotiating || (record.Step == SwapStep.FundingPrepared && !record.FundingMayHaveLeft);
+        if (!nothingSent)
+            throw new InvalidOperationException("This swap's funding transaction may be on the network: it cannot be abandoned. It ends with a claim or with its refund.");
+
+        // Closed first, then the coins: if the tool stops in between, the swap is over and the only
+        // trace is a coin lock the node forgets when it restarts.
+        var closed = record with { Step = SwapStep.Completed, Outcome = SwapOutcome.Abandoned, ParkedReason = null, LastNote = "abandoned before anything was sent" };
+        _journal.Save(entry with { Record = closed });
+        var what = "abandoned: nothing had been sent";
+        if (record.Ours.FundingTxHex is { } funding)
+            what += await _chains.Require(record.Ours.Chain).Wallet.ReleaseFundingAsync(funding, ct)
+                ? "; the coins reserved for it are back in the wallet"
+                : "; the wallet could not be reached to release the coins reserved for it (its node releases them when it restarts)";
+        return Report(closed, what, resting: true);
+    }
+
+    /// <summary>
     /// Signs our waiting claim or refund again with a higher fee, for when the first one's fee has
     /// turned out too low to confirm in time. Nothing is sent here: the new transaction is written
     /// to the journal, and the next step sends it in place of the old one. Whichever of the two
@@ -190,7 +218,11 @@ public sealed class SwapEngine : ISwapEngine
         var funding = SwapFormat.ParseTransaction(rawHex);
         var vout = HtlcContract.FindFundingOutput(funding, contract);
         if (vout < 0 || funding.Outputs[vout].Value.Satoshi != record.Ours.AmountSat)
+        {
+            // It will never be sent: give the wallet its coins back before saying so.
+            await ours.Wallet.ReleaseFundingAsync(rawHex, CancellationToken.None);
             throw new InvalidOperationException("The wallet's funding transaction does not pay the contract the agreed amount.");
+        }
 
         return record with
         {
@@ -250,6 +282,14 @@ public sealed class SwapEngine : ISwapEngine
             entry = entry with { Record = record };
             _journal.Save(entry);
         }
+        // The same for our funding: once it may have left, the swap can no longer simply be abandoned.
+        var firstFundingAttempt = tx == SwapTx.Funding && !record.FundingMayHaveLeft;
+        if (firstFundingAttempt)
+        {
+            record = record with { FundingMayHaveLeft = true };
+            entry = entry with { Record = record };
+            _journal.Save(entry);
+        }
         var result = await client.BroadcastAsync(rawHex, ct);
         var name = tx.ToString().ToLowerInvariant();
 
@@ -266,6 +306,8 @@ public sealed class SwapEngine : ISwapEngine
                 return Report(record, $"{name} transaction: no answer from the node ({result.Detail}); will read the chain again", resting: true);
 
             default:
+                // A node that refuses the very first attempt outright never had the transaction: it has not left.
+                if (firstFundingAttempt) record = record with { FundingMayHaveLeft = false };
                 var rejections = record.Rejections + 1;
                 var note = $"{name} transaction refused: {result.Detail}";
                 var next = rejections >= _policy.MaxRejections
