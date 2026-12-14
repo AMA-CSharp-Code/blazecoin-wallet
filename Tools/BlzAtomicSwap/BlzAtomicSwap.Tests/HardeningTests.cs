@@ -37,7 +37,8 @@ public class HardeningTests
         Assert.Single(w.B.Accepted);   // Bob's funding and nothing else: the claim has not been sent
     }
 
-    private static long BlocksToBobsRefund(SwapWorld w, string id) => w.Alice.Record(id).Theirs.Terms()!.LockHeight - w.B.Height;
+    /// <summary>Blocks of chain B, at its own pace, until its clock reaches the lock time of Bob's contract.</summary>
+    private static long BlocksToBobsRefund(SwapWorld w, string id) => (w.Alice.Record(id).Theirs.Terms()!.LockTime - w.B.MedianTime) / w.B.SecondsPerBlock;
 
     // ---------------------------------------------------------------- a claim that comes back too late
 
@@ -213,7 +214,7 @@ public class HardeningTests
         await w.Alice.Engine.RaiseFeeAsync(id, 7 * FeeA);
 
         var refund = Transaction.Parse(w.Alice.Record(id).Ours.SpendTxHex!, Network.Main);
-        Assert.Equal(w.Alice.Record(id).Ours.Terms()!.LockHeight, refund.LockTime.Value);
+        Assert.Equal(w.Alice.Record(id).Ours.Terms()!.LockTime, refund.LockTime.Value);
         Assert.Equal(HtlcContract.SpendSequence, refund.Inputs[0].Sequence.Value);
         await w.PumpAsync(id, 20);
         Assert.Equal(SwapOutcome.Refunded, w.Alice.Record(id).Outcome);
@@ -247,12 +248,12 @@ public class HardeningTests
     {
         var outpoint = new OutPoint(uint256.One, 0);
         var claim = HtlcContract.BuildClaim(outpoint, 10_000, new Script(OpcodeType.OP_TRUE), 100);
-        var refund = HtlcContract.BuildRefund(outpoint, 10_000, new Script(OpcodeType.OP_TRUE), 100, 1234);
+        var refund = HtlcContract.BuildRefund(outpoint, 10_000, new Script(OpcodeType.OP_TRUE), 100, 1_900_000_000);
 
         Assert.Equal(0xFFFFFFFDu, claim.Inputs[0].Sequence.Value);
         Assert.Equal(0xFFFFFFFDu, refund.Inputs[0].Sequence.Value);
         Assert.Equal(0u, claim.LockTime.Value);
-        Assert.Equal(1234u, refund.LockTime.Value);
+        Assert.Equal(1_900_000_000u, refund.LockTime.Value);
         Assert.True(refund.Inputs[0].Sequence.Value < 0xFFFFFFFF);   // not final: the lock time counts
     }
 

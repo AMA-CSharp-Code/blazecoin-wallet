@@ -8,13 +8,13 @@ namespace Blazecoin.AtomicSwap;
 /// </summary>
 public sealed class SwapTransactions(ISwapSigner signer)
 {
-    /// <summary>Our contract, locked for <paramref name="lockBlocks"/> blocks from <paramref name="height"/>.</summary>
-    public Script NewContract(SwapRecord record, SwapSecrets secrets, long height, long lockBlocks) =>
+    /// <summary>Our contract, locked for <paramref name="lockSeconds"/> from the chain's median time <paramref name="medianTime"/>.</summary>
+    public Script NewContract(SwapRecord record, SwapSecrets secrets, long medianTime, long lockSeconds) =>
         HtlcContract.Build(new HtlcTerms(
             Hex.Decode(record.SecretHashHex),
             new KeyId(Hex.Decode(record.TheirClaimKeyHashHex!)),
             signer.PublicKey(secrets, SwapKey.Refund).Hash,
-            checked((uint)(height + lockBlocks))));
+            checked((uint)(medianTime + lockSeconds))));
 
     /// <summary>Our signed claim of their contract, carrying the secret.</summary>
     public Transaction Claim(SwapRecord record, SwapSecrets secrets, long valueSat, long feeSat, string secretHex)
@@ -26,11 +26,11 @@ public sealed class SwapTransactions(ISwapSigner signer)
         return claim;
     }
 
-    /// <summary>Our signed refund of our own contract, valid from its lock height.</summary>
+    /// <summary>Our signed refund of our own contract, valid after its lock time.</summary>
     public Transaction Refund(SwapRecord record, SwapSecrets secrets, long valueSat, long feeSat)
     {
         var contract = record.Ours.ContractScript();
-        var refund = HtlcContract.BuildRefund(record.Ours.Outpoint(), valueSat, record.Ours.PayoutScript(), feeSat, record.Ours.Terms()!.LockHeight);
+        var refund = HtlcContract.BuildRefund(record.Ours.Outpoint(), valueSat, record.Ours.PayoutScript(), feeSat, record.Ours.Terms()!.LockTime);
         var signature = signer.Sign(secrets, SwapKey.Refund, HtlcContract.SignatureHash(refund, contract));
         HtlcContract.AttachRefund(refund, contract, signature, signer.PublicKey(secrets, SwapKey.Refund));
         return refund;

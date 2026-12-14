@@ -93,7 +93,22 @@ new quirk of a node is one edit. The node's error codes are named once, in `Rpc/
 - **The other side is checked on the chain.** Their contract is parsed and rebuilt byte for byte,
   and its hash, key, amount, depth and time left are read from the chain before we fund or
   reveal the secret.
-- **The secret is revealed only by the claim**, and only with enough blocks left for it to confirm.
+- **Locks are clock times, not block heights.** A contract's refund opens when its chain's clock
+  (the median time past) is after the lock time written in the script. A swap spans two chains,
+  and time is the one thing that is the same on both: the order in which the two refunds open is
+  fixed when the contracts are made, and a chain that slows down, stops or races ahead does not
+  move one lock against the other. The side that funds second checks the first side's lock
+  against its own chain's clock and against the first side's, and funds only if the first
+  refund opens later than its own by the policy's margin on both. A contract locked by block
+  height is not the swap contract: it is refused from the other side, and one of our own from
+  an older version is parked.
+- **A chain whose clock is not the present is not trusted with coins.** If a chain's clock is more
+  than four hours behind this machine's (`maxClockLagSeconds` in the policy), its node is still
+  syncing, or cut off, or the chain has stopped. Nothing is funded and our secret is not shown
+  until it is current. Taking a refund, and claiming with a secret that is already public, are
+  never held back.
+- **The secret is revealed only by the claim**, and only with enough time left for it to confirm
+  (`claimSafetyBlocks` at the chain's block spacing).
   That is asked when the claim is signed and asked again when it is sent: a tool that was stopped
   in between and comes back too late does not send it, and takes its own refund. The journal
   records that the claim may have left before the first attempt to send it; from then on the
@@ -213,14 +228,15 @@ Exit codes: 0 done, 1 could not do it (one line on the error stream says why), 2
 ## Not done yet
 
 - A public network: Litecoin testnet against a Blazecoin network that has the timelock rules.
-- **Lock times are block heights on both chains, and that is a risk, not a detail.** The side that
-  funds second is safe only if its own refund opens before the other side's in real time. A
-  height is not a time: if the second funder's chain slows down (Blazecoin has gone from 30
-  seconds a block to several minutes when a large miner leaves) while the other chain keeps
-  pace, the first funder's lock can run out first, and it can then take its refund and still
-  claim with the secret. The margin in the policy (12 hours on 24) absorbs ordinary variation
-  only. The answer is lock times as clock times (median time past), which changes the contract
-  and is not built. Until it is, do not use this tool with coins you cannot afford to lose.
+- **What clock-time locks do not cover.** A chain that makes no blocks at all cannot confirm a
+  refund however open it is. If the chain of the side that funds second stops for longer than
+  the policy's margin (12 hours by default) while the other chain runs, the first side's refund
+  can still open first. And a claim needs blocks to confirm: after a long stop, the claim and
+  the other side's refund can become valid together. Both are the nature of two chains, not of
+  this tool; the margin and `claimSafetyBlocks` are the defence, and they are yours to set.
+  Use amounts you can afford to lose while this is a proof.
+- The clock of a chain is its median time past, which runs behind real time (about an hour on
+  Bitcoin, a few minutes on Blazecoin). The margin must be longer than that lag.
 - Two copies of the tool started within the same instant on a proposal are held apart by lock
   files; two machines sharing one journal folder over a network drive are not.
 - Releasing the wallet's coin lock when a swap is abandoned after its funding transaction was

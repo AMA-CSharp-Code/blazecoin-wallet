@@ -18,17 +18,20 @@ public sealed class SwapEngine : ISwapEngine
     private readonly IReadOnlyDictionary<string, ChainAccess> _chains;
     private readonly SwapTransactions _transactions;
     private readonly SwapPolicy _policy;
+    private readonly TimeProvider _clock;
 
-    public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, ISwapSigner signer, SwapPolicy policy)
-        : this(journal, chains, new SwapTransactions(signer), policy) { }
+    public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, ISwapSigner signer, SwapPolicy policy, TimeProvider? clock = null)
+        : this(journal, chains, new SwapTransactions(signer), policy, clock) { }
 
-    public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, SwapTransactions transactions, SwapPolicy policy)
+    /// <param name="clock">This machine's clock. It is used for one thing only: to notice a chain whose own clock is far behind it.</param>
+    public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, SwapTransactions transactions, SwapPolicy policy, TimeProvider? clock = null)
     {
         policy.Validate();
         _journal = journal;
         _chains = chains;
         _transactions = transactions;
         _policy = policy;
+        _clock = clock ?? TimeProvider.System;
     }
 
     /// <summary>One step of one swap: read both chains, decide, do that one thing.</summary>
@@ -42,13 +45,16 @@ public sealed class SwapEngine : ISwapEngine
         var (ours, theirs) = (_chains.Require(record.Ours.Chain), _chains.Require(record.Theirs.Chain));
         var view = new SwapView(await ObserveAsync(ours, record.Ours, ct), await ObserveAsync(theirs, record.Theirs, ct));
 
-        switch (SwapStateMachine.Decide(record, view, ours.Profile, theirs.Profile, _policy))
+        var decision = SwapStateMachine.Decide(record, view, ours.Profile, theirs.Profile, _policy);
+        if (HeldForAStaleChain(record, decision, view, ours, theirs) is { } held) return Report(record, held, resting: true);
+
+        switch (decision)
         {
             case SwapDecision.Wait wait:
                 return Report(record, wait.Reason, resting: true);
 
             case SwapDecision.PrepareFunding:
-                return Saved(entry, await PrepareFundingAsync(entry, ours, view.Ours.Height, ct), "funding transaction signed and written down");
+                return Saved(entry, await PrepareFundingAsync(entry, ours, view.Ours.MedianTime, ct), "funding transaction signed and written down");
 
             case SwapDecision.MarkFunded:
                 return Saved(entry, record with { Step = SwapStep.Funded, Rejections = 0 }, "our contract is on the chain");
@@ -141,11 +147,41 @@ public sealed class SwapEngine : ISwapEngine
 
     // ---- the steps: each returns the record to write; nothing here has touched the network yet ----
 
-    private async Task<SwapRecord> PrepareFundingAsync(SwapEntry entry, ChainAccess ours, long height, CancellationToken ct)
+    /// <summary>
+    /// The two steps that put something at risk on the strength of what the chains show are funding
+    /// a contract and letting our own secret out. Both rest on each chain's clock (its median time
+    /// past) being the present. A node that is still syncing, or cut off, or on a chain that has
+    /// stopped, shows the past: a lock that looks far off may already be open. So neither step is
+    /// taken while either chain's clock is far behind this machine's. Everything else (taking a
+    /// refund, claiming with a secret that is already public, watching) goes on regardless.
+    /// </summary>
+    private string? HeldForAStaleChain(SwapRecord record, SwapDecision decision, SwapView view, ChainAccess ours, ChainAccess theirs)
+    {
+        var atRisk = decision switch
+        {
+            SwapDecision.PrepareFunding => true,
+            SwapDecision.PrepareClaim claim => claim.SecretHex is null && !record.SecretMayBePublic,
+            SwapDecision.Broadcast { Tx: SwapTx.Claim } => record.Role == SwapRole.Initiator && !record.SecretMayBePublic,
+            _ => false,
+        };
+        if (!atRisk) return null;
+
+        var now = _clock.GetUtcNow().ToUnixTimeSeconds();
+        foreach (var (chain, leg) in new[] { (ours, view.Ours), (theirs, view.Theirs) })
+        {
+            var behind = now - leg.MedianTime;
+            if (behind > _policy.MaxClockLagSeconds)
+                return $"not acting: the {chain.Profile.Name} chain's clock reads {ContractAudit.When(leg.MedianTime)}, {behind / 3600.0:0.#} h behind this machine's. "
+                     + "Its node is still syncing or cut off, or the chain has stopped; nothing is funded and no secret is shown until it is current";
+        }
+        return null;
+    }
+
+    private async Task<SwapRecord> PrepareFundingAsync(SwapEntry entry, ChainAccess ours, long medianTime, CancellationToken ct)
     {
         var record = entry.Record;
         var lockSeconds = record.Role == SwapRole.Initiator ? _policy.InitiatorLockSeconds : _policy.ParticipantLockSeconds;
-        var contract = _transactions.NewContract(record, entry.Secrets, height, ours.Profile.BlocksFor(lockSeconds));
+        var contract = _transactions.NewContract(record, entry.Secrets, medianTime, lockSeconds);
         var contractHex = Hex.Encode(contract.ToBytes());
 
         // The wallet signs and locks the coins; nothing is on the network yet. If we stop before
@@ -244,7 +280,13 @@ public sealed class SwapEngine : ISwapEngine
     private static async Task<LegView> ObserveAsync(ChainAccess chain, SwapLeg leg, CancellationToken ct) =>
         leg.HasOutpoint
             ? await chain.Client.ObserveAsync(leg.FundingTxId!, leg.FundingVout, leg.StartHeight, ct)
-            : new LegView(await chain.Client.GetHeightAsync(ct), OutputStatus.Unknown);
+            : await TipOnlyAsync(chain, ct);
+
+    private static async Task<LegView> TipOnlyAsync(ChainAccess chain, CancellationToken ct)
+    {
+        var tip = await chain.Client.GetTipAsync(ct);
+        return new LegView(tip.Height, OutputStatus.Unknown, MedianTime: tip.MedianTime);
+    }
 
     private StepReport Saved(SwapEntry entry, SwapRecord next, string what, bool resting = false)
     {

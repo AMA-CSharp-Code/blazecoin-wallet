@@ -117,6 +117,21 @@ public sealed class NodeDialect(JsonRpcConnection rpc)
         return (await rpc.CallAsync("getblockchaininfo", [], ct) as JsonObject)?["softforks"];
     }
 
+    /// <summary>
+    /// The chain's height and its median time past (the clock lock times are held to). Both are in
+    /// <c>getblockchaininfo</c> on every node of the family; one that leaves the median time out is
+    /// asked for the tip's header.
+    /// </summary>
+    public async Task<ChainTip> TipAsync(CancellationToken ct)
+    {
+        var info = await rpc.CallAsync("getblockchaininfo", [], ct);
+        var height = info!["blocks"]!.GetValue<long>();
+        if (info["mediantime"] is JsonValue median) return new ChainTip(height, median.GetValue<long>());
+
+        var header = await rpc.CallAsync("getblockheader", [(string)info["bestblockhash"]!], ct);
+        return new ChainTip(height, header!["mediantime"]!.GetValue<long>());
+    }
+
     /// <summary>The transaction in the mempool that spends this output, or null when none does.</summary>
     public async Task<SpendingTransaction?> SpendInMempoolAsync(string txId, int vout, CancellationToken ct)
     {

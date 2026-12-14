@@ -37,6 +37,10 @@ public static class SwapStateMachine
     public static SwapDecision Decide(SwapRecord record, SwapView view, ChainProfile ours, ChainProfile theirs, SwapPolicy policy)
     {
         if (record.ParkedReason is not null) return new SwapDecision.Wait("parked: " + record.ParkedReason);
+        // A contract of ours that this version cannot read (one locked by block height, made before
+        // locks became clock times) is not guessed at.
+        if (record.IsOpen && record.Ours.ContractHex is not null && record.Ours.Terms() is null)
+            return new SwapDecision.Park("our contract is not one this version makes (an older version locked it by block height): finish the swap with the version that started it");
 
         return record.Step switch
         {
@@ -61,7 +65,7 @@ public static class SwapStateMachine
         }
 
         // The participant funds second, and only against a contract that checks out.
-        var audit = ContractAudit.Check(record, view.Theirs, theirs, policy);
+        var audit = ContractAudit.Check(record, view, theirs, policy);
         return audit.Verdict switch
         {
             AuditVerdict.Ok => new SwapDecision.PrepareFunding(),
@@ -89,11 +93,11 @@ public static class SwapStateMachine
         if (record.Role == SwapRole.Participant)
             return new SwapDecision.Wait("waiting for the other side to claim (that shows the secret)");
 
-        var audit = ContractAudit.Check(record, view.Theirs, theirs, policy);
+        var audit = ContractAudit.Check(record, view, theirs, policy);
         return audit.Verdict switch
         {
             AuditVerdict.Ok => new SwapDecision.PrepareClaim(null),
-            AuditVerdict.Refused => new SwapDecision.Wait($"not claiming: {audit.Reason}; our refund opens at block {LockHeight(record)}"),
+            AuditVerdict.Refused => new SwapDecision.Wait($"not claiming: {audit.Reason}; our refund opens {OurRefundOpens(record)}"),
             _ => new SwapDecision.Wait(audit.Reason),
         };
     }
@@ -117,7 +121,7 @@ public static class SwapStateMachine
                 return view.Ours.Status switch
                 {
                     OutputStatus.Unspent when RefundIsOpen(record, view) => new SwapDecision.PrepareRefund(),
-                    OutputStatus.Unspent => new SwapDecision.Wait($"their contract was spent by someone else; our refund opens at block {LockHeight(record)}"),
+                    OutputStatus.Unspent => new SwapDecision.Wait($"their contract was spent by someone else; our refund opens {OurRefundOpens(record)}"),
                     _ => new SwapDecision.Park("their contract was spent by someone else and ours is not refundable"),
                 };
             default:
@@ -148,10 +152,16 @@ public static class SwapStateMachine
         }
     }
 
-    /// <summary>The refund can be broadcast once the tip is at the lock height: it is valid in the next block.</summary>
-    private static bool RefundIsOpen(SwapRecord record, SwapView view) => view.Ours.Height >= LockHeight(record);
+    /// <summary>
+    /// The refund can be sent once the chain's median time past is AFTER the lock time: it is then
+    /// valid in the next block (a transaction is final when its lock time is below that clock). At
+    /// the lock time itself it is not, and sending it would only be refused.
+    /// </summary>
+    private static bool RefundIsOpen(SwapRecord record, SwapView view) => view.Ours.MedianTime > LockTime(record);
 
-    private static uint LockHeight(SwapRecord record) => record.Ours.Terms()!.LockHeight;
+    private static uint LockTime(SwapRecord record) => record.Ours.Terms()!.LockTime;
+
+    private static string OurRefundOpens(SwapRecord record) => "after " + ContractAudit.When(LockTime(record));
 
     /// <summary>
     /// Our claim is signed and their contract is still there. Sending it shows the secret to
@@ -167,13 +177,13 @@ public static class SwapStateMachine
         if (record.Role == SwapRole.Participant || record.SecretMayBePublic) return new SwapDecision.Broadcast(SwapTx.Claim);
         if (record.Theirs.Terms() is not { } terms) return new SwapDecision.Park("their contract can no longer be read from the journal");
 
-        var blocksLeft = (long)terms.LockHeight - view.Theirs.Height;
-        if (blocksLeft >= theirs.ClaimSafetyBlocks) return new SwapDecision.Broadcast(SwapTx.Claim);
+        var secondsLeft = (long)terms.LockTime - view.Theirs.MedianTime;
+        if (secondsLeft >= theirs.ClaimSafetySeconds) return new SwapDecision.Broadcast(SwapTx.Claim);
 
         return view.Ours.Status == OutputStatus.Unspent && RefundIsOpen(record, view)
             ? new SwapDecision.PrepareRefund()
-            : new SwapDecision.Wait($"not sending the claim: only {blocksLeft} blocks before their refund opens, a claim needs {theirs.ClaimSafetyBlocks}; "
-                                    + $"the secret has not left this machine and our refund opens at block {LockHeight(record)}");
+            : new SwapDecision.Wait($"not sending the claim: only {Math.Max(secondsLeft, 0) / 60} min before their refund opens, a claim needs {theirs.ClaimSafetySeconds / 60}; "
+                                    + $"the secret has not left this machine and our refund opens {OurRefundOpens(record)}");
     }
 
     /// <summary>

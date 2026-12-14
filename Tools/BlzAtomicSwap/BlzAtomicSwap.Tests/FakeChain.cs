@@ -18,10 +18,11 @@ public enum Fault
 /// <summary>
 /// An in-memory chain that enforces what matters to a swap: an output is spent once, scripts are
 /// run by NBitcoin's interpreter (P2SH, strict DER, low S, CHECKLOCKTIMEVERIFY), and a
-/// transaction with a lock time is refused until the tip reaches it. It is both the chain client
-/// and the funding wallet of one coin.
+/// transaction with a lock time is refused until the chain's clock is past it. The clock moves
+/// with the blocks: each one adds the chain's spacing, unless a test says otherwise (a chain
+/// that slows down or stops). It is both the chain client and the funding wallet of one coin.
 /// </summary>
-public sealed class FakeChain : IChainClient, IFundingWallet
+public sealed class FakeChain(int spacingSeconds = 30, long? startTime = null) : IChainClient, IFundingWallet
 {
     private const ScriptVerify Rules = ScriptVerify.P2SH | ScriptVerify.DerSig | ScriptVerify.StrictEnc | ScriptVerify.LowS
         | ScriptVerify.NullFail | ScriptVerify.CheckLockTimeVerify | ScriptVerify.MinimalData | ScriptVerify.SigPushOnly;
@@ -35,6 +36,12 @@ public sealed class FakeChain : IChainClient, IFundingWallet
     private int _coinCounter;
 
     public long Height { get; private set; } = 1000;
+    /// <summary>The chain's median time past: the clock lock times are held to. It starts at this machine's present.</summary>
+    public long MedianTime { get; private set; } = startTime ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    /// <summary>Seconds the clock moves per block. A test changes it to make the chain run slow (large) or fast (small).</summary>
+    public int SecondsPerBlock { get; set; } = spacingSeconds;
+    /// <summary>Moves the clock with no block: the node's view going stale, or a test placing the chain in time.</summary>
+    public void SetMedianTime(long unixSeconds) => MedianTime = unixSeconds;
     public Queue<Fault> Faults { get; } = new();
     /// <summary>When set, every broadcast is refused (a node that will not take our transaction).</summary>
     public bool RefuseAll { get; set; }
@@ -77,6 +84,7 @@ public sealed class FakeChain : IChainClient, IFundingWallet
         foreach (var op in _unspent.Where(u => u.Value.Height == 0).Select(u => u.Key).ToList())
             _unspent[op] = (_unspent[op].Out, Height);
         Height += blocks - 1;
+        MedianTime += (long)blocks * SecondsPerBlock;
     }
 
     /// <summary>Satoshis sitting unspent at a script.</summary>
@@ -87,18 +95,18 @@ public sealed class FakeChain : IChainClient, IFundingWallet
 
     public Task<bool> EnforcesTimelocksAsync(CancellationToken ct = default) => Task.FromResult(TimelocksAreConsensus);
 
-    public Task<long> GetHeightAsync(CancellationToken ct = default) => Task.FromResult(Height);
+    public Task<ChainTip> GetTipAsync(CancellationToken ct = default) => Task.FromResult(new ChainTip(Height, MedianTime));
 
     public Task<LegView> ObserveAsync(string txId, int vout, long scanFromHeight, CancellationToken ct = default)
     {
         var op = new OutPoint(uint256.Parse(txId), vout);
         if (_unspent.TryGetValue(op, out var coin))
             return Task.FromResult(new LegView(Height, OutputStatus.Unspent, Depth(coin.Height), coin.Out.Value.Satoshi,
-                Encoders.Hex.EncodeData(coin.Out.ScriptPubKey.ToBytes())));
+                Encoders.Hex.EncodeData(coin.Out.ScriptPubKey.ToBytes()), MedianTime: MedianTime));
         if (_spentBy.TryGetValue(op, out var spender))
             return Task.FromResult(new LegView(Height, OutputStatus.Spent,
-                Spend: new SpendView(spender.GetHash().ToString(), spender.ToHex(), Depth(_txHeight[spender.GetHash()]))));
-        return Task.FromResult(new LegView(Height, OutputStatus.NotSeen));
+                Spend: new SpendView(spender.GetHash().ToString(), spender.ToHex(), Depth(_txHeight[spender.GetHash()])), MedianTime: MedianTime));
+        return Task.FromResult(new LegView(Height, OutputStatus.NotSeen, MedianTime: MedianTime));
     }
 
     public Task<BroadcastResult> BroadcastAsync(string rawTxHex, CancellationToken ct = default)
@@ -116,7 +124,10 @@ public sealed class FakeChain : IChainClient, IFundingWallet
     {
         if (_txHeight.ContainsKey(tx.GetHash())) return new(BroadcastStatus.AlreadyKnown);
 
-        if (tx.LockTime.Value != 0 && tx.Inputs.Any(i => i.Sequence != Sequence.Final) && tx.LockTime.Value > Height)
+        // A transaction is final when its lock time is BELOW the clock it is held to: the height of
+        // the next block for a height, the median time past for a clock time.
+        if (tx.LockTime.Value != 0 && tx.Inputs.Any(i => i.Sequence != Sequence.Final)
+            && (tx.LockTime.Value >= HtlcContract.LockTimeThreshold ? tx.LockTime.Value >= MedianTime : tx.LockTime.Value > Height))
             return new(BroadcastStatus.Rejected, "non-final");
 
         // Replacement (BIP125): an unconfirmed spend that signalled it gives way to one paying a higher fee.

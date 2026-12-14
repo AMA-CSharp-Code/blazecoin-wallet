@@ -3,12 +3,16 @@ using NBitcoin.Crypto;
 
 namespace Blazecoin.AtomicSwap;
 
-/// <summary>What a contract says: who can claim with the secret, who gets the coin back, and from which block.</summary>
+/// <summary>What a contract says: who can claim with the secret, who gets the coin back, and from when.</summary>
 /// <param name="SecretHash">SHA-256 of the 32-byte secret.</param>
 /// <param name="Claimer">HASH160 of the key that claims with the secret.</param>
 /// <param name="Refunder">HASH160 of the key that takes the refund.</param>
-/// <param name="LockHeight">The refund is valid in blocks ABOVE this height (it can be broadcast once the tip reaches it).</param>
-public sealed record HtlcTerms(byte[] SecretHash, KeyId Claimer, KeyId Refunder, uint LockHeight);
+/// <param name="LockTime">
+/// A clock time (seconds since 1970, UTC). The refund is valid once the chain's median time past
+/// is AFTER it. A clock time, not a block height, because a swap spans two chains and only time is
+/// the same on both: a chain that slows down does not move its lock relative to the other's.
+/// </param>
+public sealed record HtlcTerms(byte[] SecretHash, KeyId Claimer, KeyId Refunder, uint LockTime);
 
 /// <summary>
 /// The contract builder: builds and parses the redeem script, the claim and the refund. Pure
@@ -19,7 +23,7 @@ public sealed record HtlcTerms(byte[] SecretHash, KeyId Claimer, KeyId Refunder,
 /// OP_IF
 ///     OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 &lt;H&gt; OP_EQUALVERIFY OP_DUP OP_HASH160 &lt;claimer&gt;
 /// OP_ELSE
-///     &lt;lock height&gt; OP_CHECKLOCKTIMEVERIFY OP_DROP OP_DUP OP_HASH160 &lt;refunder&gt;
+///     &lt;lock time&gt; OP_CHECKLOCKTIMEVERIFY OP_DROP OP_DUP OP_HASH160 &lt;refunder&gt;
 /// OP_ENDIF
 /// OP_EQUALVERIFY OP_CHECKSIG
 /// </code>
@@ -29,7 +33,10 @@ public static class HtlcContract
 {
     public const int SecretSize = 32;
 
-    /// <summary>Lock times at or above this are clock times, not heights (consensus rule); the tool uses heights only.</summary>
+    /// <summary>
+    /// Lock times at or above this are clock times, below it block heights (consensus rule). The
+    /// tool uses clock times only: a contract locked by height is not one it makes or accepts.
+    /// </summary>
     public const uint LockTimeThreshold = 500_000_000;
 
     /// <summary>
@@ -44,8 +51,8 @@ public static class HtlcContract
     public static Script Build(HtlcTerms terms)
     {
         if (terms.SecretHash.Length != 32) throw new ArgumentException("The secret hash is 32 bytes.", nameof(terms));
-        if (terms.LockHeight == 0 || terms.LockHeight >= LockTimeThreshold)
-            throw new ArgumentException("The lock is a block height (1 to 499,999,999).", nameof(terms));
+        if (terms.LockTime < LockTimeThreshold)
+            throw new ArgumentException("The lock is a clock time (seconds since 1970), not a block height.", nameof(terms));
 
         return new Script(
             OpcodeType.OP_IF,
@@ -53,7 +60,7 @@ public static class HtlcContract
             OpcodeType.OP_SHA256, Op.GetPushOp(terms.SecretHash), OpcodeType.OP_EQUALVERIFY,
             OpcodeType.OP_DUP, OpcodeType.OP_HASH160, Op.GetPushOp(terms.Claimer.ToBytes()),
             OpcodeType.OP_ELSE,
-            Op.GetPushOp(terms.LockHeight), OpcodeType.OP_CHECKLOCKTIMEVERIFY, OpcodeType.OP_DROP,
+            Op.GetPushOp((long)terms.LockTime), OpcodeType.OP_CHECKLOCKTIMEVERIFY, OpcodeType.OP_DROP,
             OpcodeType.OP_DUP, OpcodeType.OP_HASH160, Op.GetPushOp(terms.Refunder.ToBytes()),
             OpcodeType.OP_ENDIF,
             OpcodeType.OP_EQUALVERIFY, OpcodeType.OP_CHECKSIG);
@@ -72,12 +79,12 @@ public static class HtlcContract
             if (ops.Count != 20) return null;
             var hash = ops[5].PushData;
             var claimer = ops[9].PushData;
-            var lockHeight = ops[11].GetLong();
+            var lockTime = ops[11].GetLong();
             var refunder = ops[16].PushData;
             if (hash is not { Length: 32 } || claimer is not { Length: 20 } || refunder is not { Length: 20 }) return null;
-            if (lockHeight is null or <= 0 or >= LockTimeThreshold) return null;
+            if (lockTime is null or < LockTimeThreshold or > uint.MaxValue) return null;
 
-            var terms = new HtlcTerms(hash, new KeyId(claimer), new KeyId(refunder), (uint)lockHeight.Value);
+            var terms = new HtlcTerms(hash, new KeyId(claimer), new KeyId(refunder), (uint)lockTime.Value);
             return Build(terms).ToBytes().AsSpan().SequenceEqual(script.ToBytes()) ? terms : null;
         }
         catch (Exception e) when (e is FormatException or ArgumentException or InvalidOperationException or EndOfStreamException)
@@ -100,20 +107,20 @@ public static class HtlcContract
 
     /// <summary>An unsigned claim: spends the contract output to <paramref name="payTo"/>, valid at once.</summary>
     public static Transaction BuildClaim(OutPoint funding, long valueSat, Script payTo, long feeSat) =>
-        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight: 0, sequence: SpendSequence);
+        BuildSpend(funding, valueSat, payTo, feeSat, lockTime: 0, sequence: SpendSequence);
 
-    /// <summary>An unsigned refund: the same spend, carrying the contract's lock height so it is valid only after it.</summary>
-    public static Transaction BuildRefund(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockHeight) =>
-        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight, SpendSequence);
+    /// <summary>An unsigned refund: the same spend, carrying the contract's lock time so it is valid only after it.</summary>
+    public static Transaction BuildRefund(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockTime) =>
+        BuildSpend(funding, valueSat, payTo, feeSat, lockTime, SpendSequence);
 
-    private static Transaction BuildSpend(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockHeight, uint sequence)
+    private static Transaction BuildSpend(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockTime, uint sequence)
     {
         if (feeSat < 0 || feeSat >= valueSat) throw new ArgumentException("The fee must be less than the locked amount.", nameof(feeSat));
         var tx = SwapFormat.Network.CreateTransaction();
         tx.Version = 1;
         tx.Inputs.Add(new TxIn(funding) { Sequence = sequence });
         tx.Outputs.Add(new TxOut(Money.Satoshis(valueSat - feeSat), payTo));
-        tx.LockTime = new LockTime(lockHeight);
+        tx.LockTime = new LockTime(lockTime);
         return tx;
     }
 

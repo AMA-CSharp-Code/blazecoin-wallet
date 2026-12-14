@@ -178,10 +178,10 @@ public sealed class RegtestNode : IAsyncDisposable
             var miningError = "no error given";
             for (var mined = 0; ; )
             {
-                var before = await node.Client.GetHeightAsync();
+                var before = (await node.Client.GetTipAsync()).Height;
                 try { await node.MineAnyAsync(100); }
                 catch (InvalidOperationException e) when (!triedPegIn) { miningError = e.Message; }
-                var height = await node.Client.GetHeightAsync();
+                var height = (await node.Client.GetTipAsync()).Height;
                 mined += (int)(height - before);
                 if (height >= 300 && await node.Client.EnforcesTimelocksAsync()) break;
                 if (height - before < 100)
@@ -249,6 +249,19 @@ public sealed class RegtestNode : IAsyncDisposable
     }, extraArguments: "-txindex=1", namedWallets: false, fundingFeeRate: 1000);
 
     public Task MineAsync(int blocks = 1) => RpcAsync("generatetoaddress", blocks, _mineTo);
+
+    /// <summary>
+    /// Takes the chain's clock past <paramref name="unixTime"/>: the node's own clock is set a minute
+    /// beyond it (regtest's <c>setmocktime</c>) and enough blocks are mined for the median of the
+    /// last eleven to be at that time. Nothing else on a chain moves its median time past.
+    /// </summary>
+    public async Task PassTimeAsync(long unixTime)
+    {
+        await RpcAsync("setmocktime", unixTime + 60);
+        await MineAsync(12);
+        var tip = await Client.GetTipAsync();
+        if (tip.MedianTime <= unixTime) throw new InvalidOperationException($"The chain's median time is {tip.MedianTime} after setmocktime: not past {unixTime}.");
+    }
 
     public async Task<JsonNode?> RpcAsync(string method, params object[] parameters)
     {
@@ -462,13 +475,16 @@ public class RegtestSwapTests
         Assert.Equal(SwapStep.Funded, entry.Record.Step);
 
         // An early refund, built by hand with the journal's key: the node must refuse it.
-        var lockHeight = entry.Record.Ours.Terms()!.LockHeight;
-        var refused = await give.Client.BroadcastAsync(HandMadeRefund(entry, giveProfile, lockHeight, giveSat).ToHex());
+        var lockTime = entry.Record.Ours.Terms()!.LockTime;
+        var now = (await give.Client.GetTipAsync()).MedianTime;
+        // The lock is a clock time, the policy's length after the chain's clock at funding.
+        Assert.InRange(lockTime, now + Policy.InitiatorLockSeconds - 600, now + Policy.InitiatorLockSeconds + 600);
+        var refused = await give.Client.BroadcastAsync(HandMadeRefund(entry, giveProfile, lockTime, giveSat).ToHex());
         Assert.Equal(BroadcastStatus.Rejected, refused.Status);
         Assert.Contains("non-final", refused.Detail);
 
         // The same refund with an earlier lock time on it is final, but the script refuses it.
-        var refusedByScript = await give.Client.BroadcastAsync(HandMadeRefund(entry, giveProfile, (uint)await give.Client.GetHeightAsync(), giveSat).ToHex());
+        var refusedByScript = await give.Client.BroadcastAsync(HandMadeRefund(entry, giveProfile, (uint)(now - 1), giveSat).ToHex());
         Assert.Equal(BroadcastStatus.Rejected, refusedByScript.Status);
         Assert.Contains("Locktime", refusedByScript.Detail);
 
@@ -477,7 +493,12 @@ public class RegtestSwapTests
         await restored.AdvanceAsync(id);
         Assert.Equal(SwapStep.Funded, journal.Load(id)!.Record.Step);   // the lock is not reached: still waiting
 
-        await give.MineAsync((int)(lockHeight - await give.Client.GetHeightAsync()));
+        // Blocks alone do not open it: a hundred of them later the chain's clock has hardly moved.
+        await give.MineAsync(100);
+        await restored.AdvanceAsync(id);
+        Assert.Equal(SwapStep.Funded, journal.Load(id)!.Record.Step);
+
+        await give.PassTimeAsync(lockTime);
         for (var round = 0; round < 6 && journal.Load(id)!.Record.IsOpen; round++)
         {
             await restored.AdvanceAsync(id);

@@ -24,7 +24,8 @@ public interface IChainClient
     /// </summary>
     Task<LegView> ObserveAsync(string txId, int vout, long scanFromHeight, CancellationToken ct = default);
 
-    Task<long> GetHeightAsync(CancellationToken ct = default);
+    /// <summary>The chain's height and its median time past.</summary>
+    Task<ChainTip> GetTipAsync(CancellationToken ct = default);
 
     /// <summary>
     /// Whether this chain refuses, as a block rule, a refund made before its lock time

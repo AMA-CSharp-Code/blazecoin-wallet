@@ -20,8 +20,7 @@ public sealed class RpcChainClient(JsonRpcConnection rpc, NodeDialect? dialect =
     private readonly NodeDialect _dialect = dialect ?? new NodeDialect(rpc);
     private readonly Dictionary<string, long> _scannedTo = [];
 
-    public async Task<long> GetHeightAsync(CancellationToken ct = default) =>
-        (await rpc.CallAsync("getblockcount", [], ct))!.GetValue<long>();
+    public Task<ChainTip> GetTipAsync(CancellationToken ct = default) => _dialect.TipAsync(ct);
 
     public async Task<bool> EnforcesTimelocksAsync(CancellationToken ct = default)
     {
@@ -44,7 +43,8 @@ public sealed class RpcChainClient(JsonRpcConnection rpc, NodeDialect? dialect =
 
     public async Task<LegView> ObserveAsync(string txId, int vout, long scanFromHeight, CancellationToken ct = default)
     {
-        var height = await GetHeightAsync(ct);
+        var tip = await GetTipAsync(ct);
+        var height = tip.Height;
 
         var unspent = await rpc.CallAsync("gettxout", [txId, vout, true], ct);
         if (unspent is not null)
@@ -52,12 +52,14 @@ public sealed class RpcChainClient(JsonRpcConnection rpc, NodeDialect? dialect =
             return new LegView(height, OutputStatus.Unspent,
                 unspent["confirmations"]!.GetValue<int>(),
                 Coins.ToSatoshis(decimal.Parse(unspent["value"]!.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture)),
-                (string)unspent["scriptPubKey"]!["hex"]!);
+                (string)unspent["scriptPubKey"]!["hex"]!, MedianTime: tip.MedianTime);
         }
 
         // Not unspent: spent in the mempool, spent in a block, or never there.
         var spend = await FindSpendInMempoolAsync(txId, vout, ct) ?? await FindSpendInBlocksAsync(txId, vout, scanFromHeight, height, ct);
-        return spend is null ? new LegView(height, OutputStatus.NotSeen) : new LegView(height, OutputStatus.Spent, Spend: spend);
+        return spend is null
+            ? new LegView(height, OutputStatus.NotSeen, MedianTime: tip.MedianTime)
+            : new LegView(height, OutputStatus.Spent, Spend: spend, MedianTime: tip.MedianTime);
     }
 
     public async Task<BroadcastResult> BroadcastAsync(string rawTxHex, CancellationToken ct = default)

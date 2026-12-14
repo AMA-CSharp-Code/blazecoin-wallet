@@ -42,13 +42,15 @@ public sealed class Party
     public SwapNegotiator Negotiator { get; private set; } = null!;
     public SwapEngine Engine { get; private set; } = null!;
     public int Restarts { get; private set; } = -1;
+    /// <summary>This machine's clock as the engine sees it from the next <see cref="Restart"/>; null = the real one.</summary>
+    public TimeProvider? Clock { get; set; }
 
     /// <summary>A new process: nothing carried over but the journal folder.</summary>
     public void Restart()
     {
         Journal = new FaultyJournal(new FileSwapJournal(Folder));
         Negotiator = new SwapNegotiator(Journal, _chains, new LocalKeySigner());
-        Engine = new SwapEngine(Journal, _chains, new LocalKeySigner(), _policy);
+        Engine = new SwapEngine(Journal, _chains, new LocalKeySigner(), _policy, Clock);
         Restarts++;
     }
 
@@ -63,7 +65,7 @@ public sealed class SwapWorld : IDisposable
 
     public static readonly ChainProfile ProfileA = new("BLZ", 30, MinConfirmations: 2, SpendFeeSatoshis: 1_000, ClaimSafetyBlocks: 6);
     public static readonly ChainProfile ProfileB = new("LTC", 150, MinConfirmations: 2, SpendFeeSatoshis: 2_000, ClaimSafetyBlocks: 3);
-    /// <summary>Initiator 1 h = 120 blocks on A; participant 30 min = 12 blocks on B; margin 15 min.</summary>
+    /// <summary>Initiator 1 h (120 blocks on A at its pace); participant 30 min (12 blocks on B); margin 15 min.</summary>
     public static readonly SwapPolicy Policy = new(InitiatorLockSeconds: 3600, ParticipantLockSeconds: 1800, MarginSeconds: 900);
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "blzswap-tests-" + Guid.NewGuid().ToString("N"));
@@ -80,8 +82,9 @@ public sealed class SwapWorld : IDisposable
     }
 
     public IReadOnlyDictionary<string, ChainAccess> Chains { get; }
-    public FakeChain A { get; } = new();
-    public FakeChain B { get; } = new();
+    private static readonly long Start = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public FakeChain A { get; } = new(ProfileA.BlockSpacingSeconds, Start);
+    public FakeChain B { get; } = new(ProfileB.BlockSpacingSeconds, Start);
     public Party Alice { get; }
     public Party Bob { get; }
     /// <summary>When false the pump does not carry Bob's contract notice to Alice, and so on.</summary>

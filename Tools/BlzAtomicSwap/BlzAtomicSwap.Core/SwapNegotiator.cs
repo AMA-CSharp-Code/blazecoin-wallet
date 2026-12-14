@@ -145,7 +145,7 @@ public sealed class SwapNegotiator(ISwapJournal journal, IReadOnlyDictionary<str
         {
             Chain = chain.Profile.Name,
             AmountSat = amountSat,
-            StartHeight = await chain.Client.GetHeightAsync(ct),
+            StartHeight = (await chain.Client.GetTipAsync(ct)).Height,
             PayoutScriptHex = await chain.Wallet.NewPayoutScriptAsync(ct),
         };
     }

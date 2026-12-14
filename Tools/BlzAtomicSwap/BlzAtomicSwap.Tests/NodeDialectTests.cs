@@ -232,7 +232,7 @@ public class NodeDialectTests
     {
         var node = new Node(c => c.Method switch
         {
-            "getblockcount" => "5",
+            "getblockchaininfo" => """{"blocks":5,"mediantime":1800000000,"bestblockhash":"ff"}""",
             "gettxout" => "null",
             "gettxspendingprevout" => $$"""[{"txid":"{{TxB}}","vout":1}]""",
             "getblockhash" => $"\"{Hash}\"",
@@ -245,6 +245,24 @@ public class NodeDialectTests
         Assert.Equal(OutputStatus.Spent, view.Status);
         Assert.Equal((TxA, 1, "51"), (view.Spend!.TxId, view.Spend.Confirmations, view.Spend.ScriptSigHex));
         Assert.Equal(["76a914aa88ac", "a914bb87"], view.Spend.OutputScriptsHex);
+        Assert.Equal((5, 1_800_000_000), (view.Height, view.MedianTime));
+    }
+
+    [Fact]
+    public async Task The_tip_is_the_height_and_the_median_time_and_a_node_that_leaves_the_median_time_out_is_asked_for_the_header()
+    {
+        var current = new Node(c => """{"blocks":812,"mediantime":1797250000,"bestblockhash":"ab"}""");
+        Assert.Equal(new ChainTip(812, 1_797_250_000), await new NodeDialect(Connect(current)).TipAsync(default));
+        Assert.Equal(["getblockchaininfo"], current.Methods);
+
+        var older = new Node(c => c.Method switch
+        {
+            "getblockchaininfo" => """{"blocks":812,"bestblockhash":"ab"}""",
+            "getblockheader" => """{"hash":"ab","height":812,"time":1797250400,"mediantime":1797250000}""",
+            _ => NoSuchMethod,
+        });
+        Assert.Equal(new ChainTip(812, 1_797_250_000), await new RpcChainClient(Connect(older)).GetTipAsync());
+        Assert.Equal("""getblockheader["ab"]""", older.Calls[1].ToString());
     }
 
     // ---------------------------------------------------------------- "the node has it already"

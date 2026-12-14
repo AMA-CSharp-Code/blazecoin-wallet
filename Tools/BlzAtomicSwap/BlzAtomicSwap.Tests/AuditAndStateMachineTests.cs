@@ -18,13 +18,15 @@ public class AuditAndStateMachineTests
     private const long OurAmount = 50_000_000, TheirAmount = 2_000_000;
     private const string OurTx = "aa00000000000000000000000000000000000000000000000000000000000001";
     private const string TheirTx = "bb00000000000000000000000000000000000000000000000000000000000002";
-    private const long OurLock = 1120, TheirLock = 1030;
+    /// <summary>The present, as both chains' clocks show it; locks are clock times after it.</summary>
+    private const long Now = 1_800_000_000;
+    private const long OurLock = Now + 3600, TheirLock = Now + 4500;
 
     private static string H(byte[] b) => Encoders.Hex.EncodeData(b);
 
     private static Script OurContract => HtlcContract.Build(new(HtlcContract.HashSecret(Secret), TheirClaim.PubKey.Hash, OurRefund.PubKey.Hash, (uint)OurLock));
-    private static Script TheirContract(uint lockHeight = (uint)TheirLock, byte[]? hash = null, Key? claimer = null) =>
-        HtlcContract.Build(new(hash ?? HtlcContract.HashSecret(Secret), (claimer ?? OurClaim).PubKey.Hash, TheirRefund.PubKey.Hash, lockHeight));
+    private static Script TheirContract(uint lockTime = (uint)TheirLock, byte[]? hash = null, Key? claimer = null) =>
+        HtlcContract.Build(new(hash ?? HtlcContract.HashSecret(Secret), (claimer ?? OurClaim).PubKey.Hash, TheirRefund.PubKey.Hash, lockTime));
 
     private static SwapRecord Record(SwapRole role, SwapStep step, Script? theirContract = null, bool theirsDelivered = true) => new()
     {
@@ -51,12 +53,14 @@ public class AuditAndStateMachineTests
         },
     };
 
-    private static LegView Unspent(long height, int confirmations, long value, Script contract) =>
-        new(height, OutputStatus.Unspent, confirmations, value, H(HtlcContract.FundingScript(contract).ToBytes()));
+    /// <param name="clock">The chain's median time past when it was read.</param>
+    private static LegView Unspent(long clock, int confirmations, long value, Script contract) =>
+        new(1000, OutputStatus.Unspent, confirmations, value, H(HtlcContract.FundingScript(contract).ToBytes()), MedianTime: clock);
 
-    private static LegView OursUnspent(long height = 1000) => Unspent(height, 5, OurAmount, OurContract);
-    private static LegView TheirsGood(long height = 1000, int confirmations = 2) => Unspent(height, confirmations, TheirAmount, TheirContract());
-    private static LegView SpentBy(string txId, int confirmations, string rawHex = "00") => new(1000, OutputStatus.Spent, Spend: new(txId, rawHex, confirmations));
+    private static LegView OursUnspent(long clock = Now) => Unspent(clock, 5, OurAmount, OurContract);
+    private static LegView TheirsGood(long clock = Now, int confirmations = 2) => Unspent(clock, confirmations, TheirAmount, TheirContract());
+    private static LegView SpentBy(string txId, int confirmations, string rawHex = "00") => new(1000, OutputStatus.Spent, Spend: new(txId, rawHex, confirmations), MedianTime: Now);
+    private static LegView NotSeen => new(1000, OutputStatus.NotSeen, MedianTime: Now);
 
     private static SwapDecision Decide(SwapRecord record, LegView ours, LegView theirs) =>
         SwapStateMachine.Decide(record, new SwapView(ours, theirs), Ours, Theirs, Policy);
@@ -64,7 +68,7 @@ public class AuditAndStateMachineTests
     // ---- the audit ----
 
     private static AuditResult Audit(SwapRole role, LegView theirs, Script? contract = null) =>
-        ContractAudit.Check(Record(role, SwapStep.Funded, contract), theirs, Theirs, Policy);
+        ContractAudit.Check(Record(role, SwapStep.Funded, contract), new SwapView(OursUnspent(), theirs), Theirs, Policy);
 
     [Fact]
     public void A_contract_that_matches_the_agreement_and_is_deep_enough_passes() =>
@@ -74,7 +78,7 @@ public class AuditAndStateMachineTests
     public void A_contract_not_yet_deep_enough_or_not_yet_seen_is_waited_for()
     {
         Assert.Equal(AuditVerdict.NotReady, Audit(SwapRole.Initiator, TheirsGood(confirmations: 1)).Verdict);
-        Assert.Equal(AuditVerdict.NotReady, Audit(SwapRole.Initiator, new LegView(1000, OutputStatus.NotSeen)).Verdict);
+        Assert.Equal(AuditVerdict.NotReady, Audit(SwapRole.Initiator, NotSeen).Verdict);
     }
 
     [Fact]
@@ -83,9 +87,9 @@ public class AuditAndStateMachineTests
         var otherHash = TheirContract(hash: HtlcContract.HashSecret(Enumerable.Repeat((byte)8, 32).ToArray()));
         var otherKey = TheirContract(claimer: TheirRefund);
 
-        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(1000, 5, TheirAmount, otherHash), otherHash).Verdict);
-        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(1000, 5, TheirAmount, otherKey), otherKey).Verdict);
-        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(1000, 5, TheirAmount - 1, TheirContract())).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(Now, 5, TheirAmount, otherHash), otherHash).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(Now, 5, TheirAmount, otherKey), otherKey).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, Unspent(Now, 5, TheirAmount - 1, TheirContract())).Verdict);
     }
 
     [Fact]
@@ -106,20 +110,21 @@ public class AuditAndStateMachineTests
     [Fact]
     public void The_initiator_does_not_reveal_the_secret_too_close_to_the_other_sides_refund()
     {
-        // 3 blocks are needed on their chain; the lock is at 1030.
-        Assert.Equal(AuditVerdict.Ok, Audit(SwapRole.Initiator, TheirsGood(height: 1027)).Verdict);
-        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, TheirsGood(height: 1028)).Verdict);
+        // 3 blocks of 150 s are needed on their chain: 450 s on its clock before the lock.
+        Assert.Equal(AuditVerdict.Ok, Audit(SwapRole.Initiator, TheirsGood(clock: TheirLock - 450)).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, TheirsGood(clock: TheirLock - 449)).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Initiator, TheirsGood(clock: TheirLock + 1)).Verdict);
     }
 
     [Fact]
     public void The_participant_funds_only_if_the_initiators_lock_outlasts_its_own_by_the_margin()
     {
-        // Needs 1800 + 900 s = 18 blocks of 150 s left on the initiator's chain.
-        var enough = TheirContract(lockHeight: 1018);
-        var short1 = TheirContract(lockHeight: 1017);
+        // Our lock would open 1800 s from now; theirs must open at least 900 s after that.
+        var enough = TheirContract(lockTime: (uint)(Now + 2700));
+        var short1 = TheirContract(lockTime: (uint)(Now + 2699));
 
-        Assert.Equal(AuditVerdict.Ok, Audit(SwapRole.Participant, Unspent(1000, 5, TheirAmount, enough), enough).Verdict);
-        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Participant, Unspent(1000, 5, TheirAmount, short1), short1).Verdict);
+        Assert.Equal(AuditVerdict.Ok, Audit(SwapRole.Participant, Unspent(Now, 5, TheirAmount, enough), enough).Verdict);
+        Assert.Equal(AuditVerdict.Refused, Audit(SwapRole.Participant, Unspent(Now, 5, TheirAmount, short1), short1).Verdict);
     }
 
     // ---- the state machine ----
@@ -129,7 +134,7 @@ public class AuditAndStateMachineTests
     {
         var initiator = Record(SwapRole.Initiator, SwapStep.Negotiating, theirsDelivered: false) with { TheirClaimKeyHashHex = null };
         var participant = Record(SwapRole.Participant, SwapStep.Negotiating, theirsDelivered: false);
-        var nothing = new LegView(1000, OutputStatus.Unknown);
+        var nothing = new LegView(1000, OutputStatus.Unknown, MedianTime: Now);
 
         Assert.IsType<SwapDecision.Wait>(Decide(initiator, nothing, nothing));
         Assert.IsType<SwapDecision.PrepareFunding>(Decide(initiator with { TheirClaimKeyHashHex = "00" }, nothing, nothing));
@@ -139,11 +144,11 @@ public class AuditAndStateMachineTests
     [Fact]
     public void The_participant_funds_against_a_good_contract_and_walks_away_from_a_bad_one()
     {
-        var good = TheirContract(lockHeight: 1100);
-        var nothing = new LegView(1000, OutputStatus.Unknown);
+        var good = TheirContract(lockTime: (uint)(Now + 15_000));
+        var nothing = new LegView(1000, OutputStatus.Unknown, MedianTime: Now);
 
-        Assert.IsType<SwapDecision.PrepareFunding>(Decide(Record(SwapRole.Participant, SwapStep.Negotiating, good), nothing, Unspent(1000, 5, TheirAmount, good)));
-        var walked = Assert.IsType<SwapDecision.Complete>(Decide(Record(SwapRole.Participant, SwapStep.Negotiating, good), nothing, Unspent(1000, 5, 1, good)));
+        Assert.IsType<SwapDecision.PrepareFunding>(Decide(Record(SwapRole.Participant, SwapStep.Negotiating, good), nothing, Unspent(Now, 5, TheirAmount, good)));
+        var walked = Assert.IsType<SwapDecision.Complete>(Decide(Record(SwapRole.Participant, SwapStep.Negotiating, good), nothing, Unspent(Now, 5, 1, good)));
         Assert.Equal(SwapOutcome.Abandoned, walked.Outcome);
     }
 
@@ -165,11 +170,11 @@ public class AuditAndStateMachineTests
 
         Assert.IsType<SwapDecision.PrepareClaim>(Decide(record, OursUnspent(), TheirsGood()));
         Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), TheirsGood(confirmations: 0)));
-        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), Unspent(1000, 5, 1, TheirContract())));   // refused: wait for the refund
-        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(OurLock - 1), new LegView(1000, OutputStatus.NotSeen)));
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), new LegView(1000, OutputStatus.NotSeen)));
-        // At the lock height the refund wins even over a contract that would pass: the claim window is over.
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), TheirsGood()));
+        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), Unspent(Now, 5, 1, TheirContract())));   // refused: wait for the refund
+        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(OurLock), NotSeen));
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock + 1), NotSeen));
+        // Past the lock time the refund wins even over a contract that would pass: the claim window is over.
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock + 1), TheirsGood()));
     }
 
     [Fact]
@@ -180,13 +185,13 @@ public class AuditAndStateMachineTests
         HtlcContract.AttachClaim(claimOfOurs, OurContract, TheirClaim.Sign(HtlcContract.SignatureHash(claimOfOurs, OurContract)).ToDER(), TheirClaim.PubKey, Secret);
 
         Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), TheirsGood()));
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), TheirsGood()));
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock + 1), TheirsGood()));
         var claim = Assert.IsType<SwapDecision.PrepareClaim>(Decide(record, SpentBy("their-claim", 0, claimOfOurs.ToHex()), TheirsGood()));
         Assert.Equal(H(Secret), claim.SecretHex);
         // Spent, and no secret to be read: nothing the tool can do by itself.
         Assert.IsType<SwapDecision.Park>(Decide(record, SpentBy("mystery", 1), TheirsGood()));
         // Reorganised away: the journal still has the funding transaction.
-        Assert.IsType<SwapDecision.Broadcast>(Decide(record, new LegView(1000, OutputStatus.NotSeen), TheirsGood()));
+        Assert.IsType<SwapDecision.Broadcast>(Decide(record, NotSeen, TheirsGood()));
     }
 
     [Fact]
@@ -207,7 +212,7 @@ public class AuditAndStateMachineTests
         var record = Record(SwapRole.Initiator, SwapStep.ClaimPrepared);
 
         Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), SpentBy("their-refund", 3)));
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), SpentBy("their-refund", 3)));
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock + 1), SpentBy("their-refund", 3)));
         Assert.IsType<SwapDecision.Park>(Decide(record, SpentBy("gone", 3), SpentBy("their-refund", 3)));
     }
 
@@ -216,7 +221,7 @@ public class AuditAndStateMachineTests
     {
         var record = Record(SwapRole.Participant, SwapStep.RefundPrepared);
 
-        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Refund), Decide(record, OursUnspent(OurLock), TheirsGood()));
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Refund), Decide(record, OursUnspent(OurLock + 1), TheirsGood()));
         Assert.IsType<SwapDecision.Wait>(Decide(record, SpentBy("our-refund", 1), TheirsGood()));
         Assert.Equal(SwapOutcome.Refunded, Assert.IsType<SwapDecision.Complete>(Decide(record, SpentBy("our-refund", 2), TheirsGood())).Outcome);
     }
@@ -226,7 +231,7 @@ public class AuditAndStateMachineTests
     {
         var record = Record(SwapRole.Participant, SwapStep.RefundPrepared) with { ParkedReason = "look at me" };
 
-        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(OurLock), TheirsGood()));
+        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(OurLock + 1), TheirsGood()));
     }
 
     // ---- the policy ----
@@ -254,23 +259,23 @@ public class AuditAndStateMachineTests
     public void A_signed_claim_that_never_left_is_not_sent_once_their_refund_is_too_near()
     {
         var record = Record(SwapRole.Initiator, SwapStep.ClaimPrepared);
-        var tooLate = TheirsGood(height: TheirLock - Theirs.ClaimSafetyBlocks + 1);
+        var tooLate = TheirsGood(clock: TheirLock - Theirs.ClaimSafetySeconds + 1);
 
         // Time enough: sent. One block short: kept, and the secret with it.
-        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim), Decide(record, OursUnspent(), TheirsGood(height: TheirLock - Theirs.ClaimSafetyBlocks)));
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim), Decide(record, OursUnspent(), TheirsGood(clock: TheirLock - Theirs.ClaimSafetySeconds)));
         var wait = Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), tooLate));
         Assert.Contains("not sending the claim", wait.Reason);
-        Assert.Contains(OurLock.ToString(), wait.Reason);
+        Assert.Contains(ContractAudit.When(OurLock), wait.Reason);
         // Past their lock altogether it is the same answer.
-        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), TheirsGood(height: TheirLock + 40)));
+        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), TheirsGood(clock: TheirLock + 40)));
         // And once our own lock is reached, the way out is our refund.
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), tooLate));
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock + 1), tooLate));
     }
 
     [Fact]
     public void A_claim_that_may_have_left_already_is_sent_again_however_late()
     {
-        var tooLate = TheirsGood(height: TheirLock + 5);
+        var tooLate = TheirsGood(clock: TheirLock + 5);
 
         // The secret may be out: holding the claim back would only leave the other side to use it alone.
         Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim),
@@ -302,7 +307,7 @@ public class AuditAndStateMachineTests
     {
         var elsewhere = new LegView(1000, OutputStatus.Spent, Spend: new("another-id", "not-a-transaction", 3, null, ["a914bb87"]));
 
-        Assert.IsType<SwapDecision.PrepareRefund>(Decide(Record(SwapRole.Initiator, SwapStep.ClaimPrepared), OursUnspent(OurLock), elsewhere));
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(Record(SwapRole.Initiator, SwapStep.ClaimPrepared), OursUnspent(OurLock + 1), elsewhere));
         Assert.IsType<SwapDecision.Park>(Decide(Record(SwapRole.Initiator, SwapStep.RefundPrepared), elsewhere, TheirsGood()));
     }
 
