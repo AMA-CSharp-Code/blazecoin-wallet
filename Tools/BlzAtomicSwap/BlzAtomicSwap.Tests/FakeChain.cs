@@ -30,6 +30,7 @@ public sealed class FakeChain : IChainClient, IFundingWallet
 
     private readonly Dictionary<OutPoint, (TxOut Out, long Height)> _unspent = [];
     private readonly Dictionary<OutPoint, Transaction> _spentBy = [];
+    private readonly Dictionary<OutPoint, (TxOut Out, long Height)> _spentCoins = [];
     private readonly Dictionary<uint256, long> _txHeight = [];   // 0 = mempool
     private int _coinCounter;
 
@@ -42,6 +43,32 @@ public sealed class FakeChain : IChainClient, IFundingWallet
     /// <summary>Transactions the network took, in order (the wallet's source coins are not transactions).</summary>
     public List<Transaction> Accepted { get; } = [];
     public int BroadcastCalls { get; private set; }
+    /// <summary>Unconfirmed transactions that gave way to one paying a higher fee.</summary>
+    public List<Transaction> Replaced { get; } = [];
+    /// <summary>
+    /// Puts a transaction on the chain as a miner would, with no relay rules asked: for a copy of
+    /// somebody's transaction with its signature re-encoded (same effect, different id).
+    /// </summary>
+    public void MineDirectly(Transaction tx)
+    {
+        foreach (var input in tx.Inputs)
+        {
+            if (_spentBy.TryGetValue(input.PrevOut, out var waiting))
+            {
+                foreach (var old in waiting.Inputs) { _unspent[old.PrevOut] = _spentCoins[old.PrevOut]; _spentBy.Remove(old.PrevOut); _spentCoins.Remove(old.PrevOut); }
+                for (var n = 0; n < waiting.Outputs.Count; n++) _unspent.Remove(new OutPoint(waiting.GetHash(), n));
+                _txHeight.Remove(waiting.GetHash());
+                Accepted.Remove(waiting);
+            }
+            _spentCoins[input.PrevOut] = _unspent[input.PrevOut];
+            _unspent.Remove(input.PrevOut);
+            _spentBy[input.PrevOut] = tx;
+        }
+        for (var n = 0; n < tx.Outputs.Count; n++) _unspent[new OutPoint(tx.GetHash(), n)] = (tx.Outputs[n], 0);
+        _txHeight[tx.GetHash()] = 0;
+        Accepted.Add(tx);
+        Mine();
+    }
 
     public void Mine(int blocks = 1)
     {
@@ -92,6 +119,20 @@ public sealed class FakeChain : IChainClient, IFundingWallet
         if (tx.LockTime.Value != 0 && tx.Inputs.Any(i => i.Sequence != Sequence.Final) && tx.LockTime.Value > Height)
             return new(BroadcastStatus.Rejected, "non-final");
 
+        // Replacement (BIP125): an unconfirmed spend that signalled it gives way to one paying a higher fee.
+        foreach (var input in tx.Inputs)
+        {
+            if (!_spentBy.TryGetValue(input.PrevOut, out var waiting) || _txHeight[waiting.GetHash()] != 0) continue;
+            if (waiting.Inputs.All(i => i.Sequence >= 0xFFFFFFFE)) return new(BroadcastStatus.Rejected, "txn-mempool-conflict");
+            var paidBefore = waiting.Inputs.Sum(i => _spentCoins[i.PrevOut].Out.Value.Satoshi) - waiting.Outputs.Sum(o => o.Value.Satoshi);
+            var paysNow = tx.Inputs.Sum(i => (_spentCoins.TryGetValue(i.PrevOut, out var c) ? c : _unspent[i.PrevOut]).Out.Value.Satoshi) - tx.Outputs.Sum(o => o.Value.Satoshi);
+            if (paysNow <= paidBefore) return new(BroadcastStatus.Rejected, "insufficient fee, rejecting replacement");
+            foreach (var old in waiting.Inputs) { _unspent[old.PrevOut] = _spentCoins[old.PrevOut]; _spentBy.Remove(old.PrevOut); _spentCoins.Remove(old.PrevOut); }
+            for (var n = 0; n < waiting.Outputs.Count; n++) _unspent.Remove(new OutPoint(waiting.GetHash(), n));
+            _txHeight.Remove(waiting.GetHash());
+            Accepted.Remove(waiting);
+            Replaced.Add(waiting);
+        }
         long inSum = 0;
         for (var i = 0; i < tx.Inputs.Count; i++)
         {
@@ -106,6 +147,7 @@ public sealed class FakeChain : IChainClient, IFundingWallet
 
         foreach (var input in tx.Inputs)
         {
+            _spentCoins[input.PrevOut] = _unspent[input.PrevOut];
             _unspent.Remove(input.PrevOut);
             _spentBy[input.PrevOut] = tx;
         }

@@ -86,6 +86,8 @@ public interface ISwapEngine
     Task<StepReport> AdvanceAsync(string swapId, CancellationToken ct = default);
     /// <summary>Lets the tool act again on a swap it had parked.</summary>
     void Resume(string swapId);
+    /// <summary>Signs the swap's waiting claim or refund again with a higher fee (satoshis); the next step sends it.</summary>
+    Task<StepReport> RaiseFeeAsync(string swapId, long feeSat, CancellationToken ct = default);
 }
 
 /// <summary>The swap journal: the only part that writes to disk.</summary>

@@ -32,8 +32,12 @@ public static class HtlcContract
     /// <summary>Lock times at or above this are clock times, not heights (consensus rule); the tool uses heights only.</summary>
     public const uint LockTimeThreshold = 500_000_000;
 
-    /// <summary>A refund's input sequence: not final, so the lock time is enforced; opt-in replacement not signalled.</summary>
-    private const uint RefundSequence = 0xFFFFFFFE;
+    /// <summary>
+    /// The input sequence of a claim and of a refund: not final, so a refund's lock time is
+    /// enforced, and it signals that the transaction may be replaced (BIP125), so a claim or
+    /// refund whose fee turns out too low can be sent again with a higher one.
+    /// </summary>
+    public const uint SpendSequence = 0xFFFFFFFD;
 
     public static byte[] HashSecret(byte[] secret) => Hashes.SHA256(secret);
 
@@ -96,16 +100,16 @@ public static class HtlcContract
 
     /// <summary>An unsigned claim: spends the contract output to <paramref name="payTo"/>, valid at once.</summary>
     public static Transaction BuildClaim(OutPoint funding, long valueSat, Script payTo, long feeSat) =>
-        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight: 0, sequence: Sequence.Final);
+        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight: 0, sequence: SpendSequence);
 
     /// <summary>An unsigned refund: the same spend, carrying the contract's lock height so it is valid only after it.</summary>
     public static Transaction BuildRefund(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockHeight) =>
-        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight, RefundSequence);
+        BuildSpend(funding, valueSat, payTo, feeSat, lockHeight, SpendSequence);
 
     private static Transaction BuildSpend(OutPoint funding, long valueSat, Script payTo, long feeSat, uint lockHeight, uint sequence)
     {
         if (feeSat < 0 || feeSat >= valueSat) throw new ArgumentException("The fee must be less than the locked amount.", nameof(feeSat));
-        var tx = Network.Main.CreateTransaction();
+        var tx = SwapFormat.Network.CreateTransaction();
         tx.Version = 1;
         tx.Inputs.Add(new TxIn(funding) { Sequence = sequence });
         tx.Outputs.Add(new TxOut(Money.Satoshis(valueSat - feeSat), payTo));
@@ -140,20 +144,23 @@ public static class HtlcContract
     /// </summary>
     public static byte[]? ExtractSecret(Transaction spend, OutPoint funding, Script contract)
     {
+        foreach (var input in spend.Inputs)
+            if (input.PrevOut == funding) return ExtractSecret(input.ScriptSig, contract);
+        return null;
+    }
+
+    /// <summary>The same, from the script of the input that spends the contract's output.</summary>
+    public static byte[]? ExtractSecret(Script scriptSig, Script contract)
+    {
         var terms = TryParse(contract);
         if (terms is null) return null;
-        foreach (var input in spend.Inputs)
-        {
-            if (input.PrevOut != funding) continue;
-            List<Op> ops;
-            try { ops = input.ScriptSig.ToOps().ToList(); }
-            catch (Exception e) when (e is FormatException or EndOfStreamException) { return null; }
-            if (ops.Count != 5) return null;
-            var secret = ops[2].PushData;
-            if (secret is not { Length: SecretSize }) return null;
-            return HashSecret(secret).AsSpan().SequenceEqual(terms.SecretHash) ? secret : null;
-        }
-        return null;
+        List<Op> ops;
+        try { ops = scriptSig.ToOps().ToList(); }
+        catch (Exception e) when (e is FormatException or EndOfStreamException) { return null; }
+        if (ops.Count != 5) return null;
+        var secret = ops[2].PushData;
+        if (secret is not { Length: SecretSize }) return null;
+        return HashSecret(secret).AsSpan().SequenceEqual(terms.SecretHash) ? secret : null;
     }
 
     private static byte[] WithHashType(byte[] derSignature) => [.. derSignature, (byte)SigHash.All];

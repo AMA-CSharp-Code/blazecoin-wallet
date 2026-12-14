@@ -37,6 +37,11 @@ public sealed class SwapNegotiator(ISwapJournal journal, IReadOnlyDictionary<str
         await RequireTimelocksAsync(ours, theirs, ct);
         if (Hex.Decode(proposal.SecretHashHex).Length != 32 || Hex.Decode(proposal.InitiatorClaimKeyHashHex).Length != 20)
             throw new ArgumentException("The proposal's hash or key is the wrong size.");
+        // Two runs of 'accept' on one proposal would each make keys and the later save would silently
+        // replace the earlier, whose acceptance may already have been sent. So the swap is taken
+        // first, and so is its secret hash, which closes the same gap for the one-secret-one-swap check.
+        using var owned = journal.Own(proposal.SwapId);
+        using var hashOwned = journal.Own("hash-" + proposal.SecretHashHex.ToLowerInvariant());
         if (journal.Load(proposal.SwapId) is not null)
             throw new InvalidOperationException($"Swap {proposal.SwapId} is already in the journal.");
         // One secret, one swap: a hash seen before would let its old secret open this contract.

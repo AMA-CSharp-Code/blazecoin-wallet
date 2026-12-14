@@ -239,4 +239,105 @@ public class AuditAndStateMachineTests
         Assert.Throws<ArgumentException>(() => new SwapPolicy(3600, 0, 900).Validate());
         Assert.Throws<ArgumentException>(() => new SwapPolicy(MaxRejections: 0).Validate());
     }
+
+    // ---- a claim that has become too late, a copy of our spend under another id, a secret the node decoded ----
+
+    private static string PaysOurScript()
+    {
+        var tx = Network.Main.CreateTransaction();
+        tx.Inputs.Add(new TxIn(new OutPoint(uint256.Parse(TheirTx), 0)));
+        tx.Outputs.Add(new TxOut(Money.Satoshis(1_000), new Script(OpcodeType.OP_TRUE)));   // "51": the payout script of the records here
+        return tx.ToHex();
+    }
+
+    [Fact]
+    public void A_signed_claim_that_never_left_is_not_sent_once_their_refund_is_too_near()
+    {
+        var record = Record(SwapRole.Initiator, SwapStep.ClaimPrepared);
+        var tooLate = TheirsGood(height: TheirLock - Theirs.ClaimSafetyBlocks + 1);
+
+        // Time enough: sent. One block short: kept, and the secret with it.
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim), Decide(record, OursUnspent(), TheirsGood(height: TheirLock - Theirs.ClaimSafetyBlocks)));
+        var wait = Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), tooLate));
+        Assert.Contains("not sending the claim", wait.Reason);
+        Assert.Contains(OurLock.ToString(), wait.Reason);
+        // Past their lock altogether it is the same answer.
+        Assert.IsType<SwapDecision.Wait>(Decide(record, OursUnspent(), TheirsGood(height: TheirLock + 40)));
+        // And once our own lock is reached, the way out is our refund.
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(record, OursUnspent(OurLock), tooLate));
+    }
+
+    [Fact]
+    public void A_claim_that_may_have_left_already_is_sent_again_however_late()
+    {
+        var tooLate = TheirsGood(height: TheirLock + 5);
+
+        // The secret may be out: holding the claim back would only leave the other side to use it alone.
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim),
+            Decide(Record(SwapRole.Initiator, SwapStep.ClaimPrepared) with { SecretMayBePublic = true }, OursUnspent(), tooLate));
+        // The participant's secret came off the chain: it is public by its nature.
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim), Decide(Record(SwapRole.Participant, SwapStep.ClaimPrepared), OursUnspent(), tooLate));
+    }
+
+    [Theory]
+    [InlineData(false)]   // read from the raw transaction
+    [InlineData(true)]    // read from what the node decoded
+    public void A_copy_of_our_claim_or_refund_under_another_id_is_still_ours(bool decodedByNode)
+    {
+        LegView Copy(int confirmations) => new(1000, OutputStatus.Spent,
+            Spend: decodedByNode ? new("another-id", "not-a-transaction", confirmations, null, ["a914bb87", "51"]) : new("another-id", PaysOurScript(), confirmations));
+
+        var claiming = Record(SwapRole.Initiator, SwapStep.ClaimPrepared);
+        Assert.IsType<SwapDecision.Wait>(Decide(claiming, OursUnspent(), Copy(1)));
+        Assert.Equal(SwapOutcome.Claimed, Assert.IsType<SwapDecision.Complete>(Decide(claiming, OursUnspent(), Copy(2))).Outcome);
+        // It never becomes "their contract went elsewhere", so past our lock no refund is made on top of the claim.
+        Assert.IsType<SwapDecision.Complete>(Decide(claiming, OursUnspent(OurLock + 50), Copy(2)));
+
+        var refunding = Record(SwapRole.Initiator, SwapStep.RefundPrepared);
+        Assert.Equal(SwapOutcome.Refunded, Assert.IsType<SwapDecision.Complete>(Decide(refunding, Copy(2), TheirsGood())).Outcome);
+    }
+
+    [Fact]
+    public void A_spend_that_pays_somewhere_else_is_not_ours()
+    {
+        var elsewhere = new LegView(1000, OutputStatus.Spent, Spend: new("another-id", "not-a-transaction", 3, null, ["a914bb87"]));
+
+        Assert.IsType<SwapDecision.PrepareRefund>(Decide(Record(SwapRole.Initiator, SwapStep.ClaimPrepared), OursUnspent(OurLock), elsewhere));
+        Assert.IsType<SwapDecision.Park>(Decide(Record(SwapRole.Initiator, SwapStep.RefundPrepared), elsewhere, TheirsGood()));
+    }
+
+    [Fact]
+    public void The_spend_we_signed_a_higher_fee_over_is_replaced_while_it_waits_and_is_ours_once_it_confirms()
+    {
+        var claiming = Record(SwapRole.Initiator, SwapStep.ClaimPrepared);
+        claiming = claiming with { Theirs = claiming.Theirs with { ReplacedSpendTxId = "old-claim" } };
+        LegView Old(int confirmations) => new(1000, OutputStatus.Spent, Spend: new("old-claim", PaysOurScript(), confirmations));
+
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Claim), Decide(claiming, OursUnspent(), Old(0)));
+        Assert.IsType<SwapDecision.Wait>(Decide(claiming, OursUnspent(), Old(1)));
+        Assert.Equal(SwapOutcome.Claimed, Assert.IsType<SwapDecision.Complete>(Decide(claiming, OursUnspent(), Old(2))).Outcome);
+
+        var refunding = Record(SwapRole.Initiator, SwapStep.RefundPrepared);
+        refunding = refunding with { Ours = refunding.Ours with { ReplacedSpendTxId = "old-refund" } };
+        Assert.Equal(new SwapDecision.Broadcast(SwapTx.Refund),
+            Decide(refunding, new LegView(1000, OutputStatus.Spent, Spend: new("old-refund", PaysOurScript(), 0)), TheirsGood()));
+    }
+
+    [Fact]
+    public void The_secret_is_read_from_the_script_the_node_decoded_when_the_transaction_itself_cannot_be_read_here()
+    {
+        // Their claim of our contract, in a transaction of a form this tool does not parse.
+        var scriptSig = new Script(Op.GetPushOp(new byte[71]), Op.GetPushOp(TheirClaim.PubKey.ToBytes()), Op.GetPushOp(Secret), OpcodeType.OP_1, Op.GetPushOp(OurContract.ToBytes()));
+        LegView Claimed(string? script) => new(1000, OutputStatus.Spent, Spend: new("their-claim", "not-a-transaction", 1, script));
+
+        var decision = Decide(Record(SwapRole.Participant, SwapStep.Funded), Claimed(H(scriptSig.ToBytes())), TheirsGood());
+        Assert.Equal(H(Secret), Assert.IsType<SwapDecision.PrepareClaim>(decision).SecretHex);
+
+        // With neither road open the swap is parked, as before: nothing is guessed.
+        Assert.IsType<SwapDecision.Park>(Decide(Record(SwapRole.Participant, SwapStep.Funded), Claimed(null), TheirsGood()));
+        Assert.IsType<SwapDecision.Park>(Decide(Record(SwapRole.Participant, SwapStep.Funded), Claimed("zz"), TheirsGood()));
+        // A script that shows a different secret is no secret.
+        var wrong = new Script(Op.GetPushOp(new byte[71]), Op.GetPushOp(TheirClaim.PubKey.ToBytes()), Op.GetPushOp(new byte[32]), OpcodeType.OP_1, Op.GetPushOp(OurContract.ToBytes()));
+        Assert.IsType<SwapDecision.Park>(Decide(Record(SwapRole.Participant, SwapStep.Funded), Claimed(H(wrong.ToBytes())), TheirsGood()));
+    }
 }

@@ -104,8 +104,11 @@ public static class SwapStateMachine
         switch (leg.Status)
         {
             case OutputStatus.Unspent:
+                return ClaimMayStillBeSent(record, view, theirs);
+            case OutputStatus.Spent when leg.Spend!.Confirmations == 0 && leg.Spend.TxId == record.Theirs.ReplacedSpendTxId:
+                // The claim we signed a higher fee over is still waiting: send the one that replaces it.
                 return new SwapDecision.Broadcast(SwapTx.Claim);
-            case OutputStatus.Spent when leg.Spend!.TxId == record.Theirs.SpendTxId:
+            case OutputStatus.Spent when IsOurSpend(leg.Spend!, record.Theirs):
                 return leg.Spend.Confirmations >= theirs.MinConfirmations
                     ? new SwapDecision.Complete(SwapOutcome.Claimed, "our claim is confirmed")
                     : new SwapDecision.Wait($"our claim has {leg.Spend.Confirmations} of {theirs.MinConfirmations} confirmations");
@@ -129,7 +132,9 @@ public static class SwapStateMachine
         {
             case OutputStatus.Unspent:
                 return new SwapDecision.Broadcast(SwapTx.Refund);
-            case OutputStatus.Spent when leg.Spend!.TxId == record.Ours.SpendTxId:
+            case OutputStatus.Spent when leg.Spend!.Confirmations == 0 && leg.Spend.TxId == record.Ours.ReplacedSpendTxId:
+                return new SwapDecision.Broadcast(SwapTx.Refund);
+            case OutputStatus.Spent when IsOurSpend(leg.Spend!, record.Ours):
                 return leg.Spend.Confirmations >= ours.MinConfirmations
                     ? new SwapDecision.Complete(SwapOutcome.Refunded, "our refund is confirmed")
                     : new SwapDecision.Wait($"our refund has {leg.Spend.Confirmations} of {ours.MinConfirmations} confirmations");
@@ -148,14 +153,58 @@ public static class SwapStateMachine
 
     private static uint LockHeight(SwapRecord record) => record.Ours.Terms()!.LockHeight;
 
+    /// <summary>
+    /// Our claim is signed and their contract is still there. Sending it shows the secret to
+    /// everyone, so the rule that held when it was signed is asked again now: is there still time
+    /// for it to confirm before their refund opens? If the tool was stopped between the signing and
+    /// the sending and comes back too late, the claim stays unsent, the secret stays ours, and our
+    /// own refund is the way out. That holds only while the claim has never left this machine
+    /// (<see cref="SwapRecord.SecretMayBePublic"/>) and the secret is ours to keep (the initiator's:
+    /// the participant's came off the chain and is public already).
+    /// </summary>
+    private static SwapDecision ClaimMayStillBeSent(SwapRecord record, SwapView view, ChainProfile theirs)
+    {
+        if (record.Role == SwapRole.Participant || record.SecretMayBePublic) return new SwapDecision.Broadcast(SwapTx.Claim);
+        if (record.Theirs.Terms() is not { } terms) return new SwapDecision.Park("their contract can no longer be read from the journal");
+
+        var blocksLeft = (long)terms.LockHeight - view.Theirs.Height;
+        if (blocksLeft >= theirs.ClaimSafetyBlocks) return new SwapDecision.Broadcast(SwapTx.Claim);
+
+        return view.Ours.Status == OutputStatus.Unspent && RefundIsOpen(record, view)
+            ? new SwapDecision.PrepareRefund()
+            : new SwapDecision.Wait($"not sending the claim: only {blocksLeft} blocks before their refund opens, a claim needs {theirs.ClaimSafetyBlocks}; "
+                                    + $"the secret has not left this machine and our refund opens at block {LockHeight(record)}");
+    }
+
+    /// <summary>
+    /// Whether a spend of a contract is the one we made. Its id is the first sign, but an id can be
+    /// changed by anyone who re-encodes the signature (and a spend replaced with a higher fee has a
+    /// new one), so the second is what it does: it pays the script our claim or refund pays.
+    /// </summary>
+    private static bool IsOurSpend(SpendView spend, SwapLeg leg)
+    {
+        if (spend.TxId == leg.SpendTxId) return true;
+        if (leg.PayoutScriptHex is not { Length: > 0 } payout) return false;
+        if (spend.OutputScriptsHex is { } scripts) return scripts.Any(s => Hex.Same(s, payout));
+        return SwapFormat.TryParseTransaction(spend.RawHex) is { } tx && tx.Outputs.Any(o => Hex.Same(Hex.Encode(o.ScriptPubKey.ToBytes()), payout));
+    }
+
+    /// <summary>
+    /// The secret a claim of our contract showed. The spending input's script is taken as the node
+    /// decoded it when the chain client gives it; otherwise the raw transaction is read here. A
+    /// spend that shows no secret by either road gives null, and the caller parks the swap.
+    /// </summary>
     private static string? RevealedSecret(SwapRecord record, SwapView view)
     {
-        if (view.Ours.Spend is null) return null;
-        Transaction spend;
-        try { spend = Transaction.Parse(view.Ours.Spend.RawHex, Network.Main); }
-        // A spending transaction we cannot read shows us no secret; the caller parks the swap.
-        catch (Exception e) when (e is FormatException or EndOfStreamException or ArgumentException) { return null; }
-        var secret = HtlcContract.ExtractSecret(spend, record.Ours.Outpoint(), record.Ours.ContractScript());
+        if (view.Ours.Spend is not { } spend) return null;
+        byte[]? secret = null;
+        if (spend.ScriptSigHex is { Length: > 0 } scriptSig)
+        {
+            try { secret = HtlcContract.ExtractSecret(new Script(Hex.Decode(scriptSig)), record.Ours.ContractScript()); }
+            catch (FormatException) { secret = null; }
+        }
+        if (secret is null && SwapFormat.TryParseTransaction(spend.RawHex) is { } tx)
+            secret = HtlcContract.ExtractSecret(tx, record.Ours.Outpoint(), record.Ours.ContractScript());
         return secret is null ? null : Hex.Encode(secret);
     }
 }

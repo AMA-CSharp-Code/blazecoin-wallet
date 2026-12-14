@@ -27,6 +27,7 @@
 #   installer/Build-MacRelease.sh                       # everything, version read from the csproj
 #   installer/Build-MacRelease.sh --skip-daemon --daemon-dir ~/blz-daemon   # reuse prebuilt blazecoind/blazecoin-cli
 #   installer/Build-MacRelease.sh --skip-publish        # reuse the last dotnet publish output
+#   installer/Build-MacRelease.sh --node-only           # steps 1 and 3b only: build the node, pack it on its own
 #   --version X.Y.Z   --core <path to Blazecoin_Wallet_V2_Core>   --out <dir>   --jobs N
 #   --xcode <Xcode.app|Developer dir>   # override the auto-detected Xcode for the MAUI head
 set -euo pipefail
@@ -39,6 +40,7 @@ OUT=""
 DAEMON_DIR=""
 SKIP_DAEMON=0
 SKIP_PUBLISH=0
+NODE_ONLY=0
 XCODE=""            # Developer dir or Xcode.app to build the MAUI head with; auto-detected when empty
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
@@ -50,6 +52,7 @@ while [ $# -gt 0 ]; do
     --daemon-dir)   DAEMON_DIR="$2"; shift 2 ;;
     --skip-daemon)  SKIP_DAEMON=1; shift ;;
     --skip-publish) SKIP_PUBLISH=1; shift ;;
+    --node-only)    NODE_ONLY=1; shift ;;
     --xcode)        XCODE="$2"; shift 2 ;;
     --jobs)         JOBS="$2"; shift 2 ;;
     -h|--help)      sed -n '2,30p' "$0"; exit 0 ;;
@@ -60,6 +63,13 @@ done
 [ "$(uname -s)" = "Darwin" ] || { echo "This script must run on macOS." >&2; exit 1; }
 [ -f "$WALLET_ROOT/BlazecoinWallet.Maui.csproj" ] || { echo "wallet csproj not found under $WALLET_ROOT" >&2; exit 1; }
 
+# A node-only run is named after the NODE's version (configure.ac), never the wallet's: with the wallet's
+# version it would work in that wallet release's folders, rebuild over its cached node and delete its
+# node/ archive (step 3b starts with rm -rf "$OUT/node").
+if [ "$NODE_ONLY" = "1" ] && [ -z "$VER" ]; then
+  core_num() { sed -n "s/^define(_CLIENT_VERSION_$1, *\([0-9]*\)).*/\1/p" "$CORE/configure.ac" | head -1; }
+  VER="node-$(core_num MAJOR).$(core_num MINOR).$(core_num BUILD)"
+fi
 # Version = the csproj's ApplicationDisplayVersion unless overridden (same source of truth as Build-Installer.ps1).
 if [ -z "$VER" ]; then
   VER="$(sed -n 's/.*<ApplicationDisplayVersion>\([^<]*\)<.*/\1/p' "$WALLET_ROOT/BlazecoinWallet.Maui.csproj" | head -1)"
@@ -130,6 +140,8 @@ for f in blazecoind blazecoin-cli; do
 done
 "$DAEMON_DIR/blazecoind" --version | head -1 | tee -a "$LOG"
 DAEMON_VER="$("$DAEMON_DIR/blazecoind" --version | head -1 | sed 's/.*version //')"
+
+if [ "$NODE_ONLY" != "1" ]; then   # steps 2 and 3, the wallet: skipped by --node-only (closed before step 3b)
 
 # The Xcode major.minor that .NET for MacCatalyst demands, read from the installed SDK pack name
 # (e.g. Microsoft.MacCatalyst.Sdk.net10.0_26.4 -> 26.4). Highest installed pack wins.
@@ -289,6 +301,7 @@ ditto -c -k --sequesterRsrc --keepParent "$BUNDLE" "$ZIP"
 SHA="$(cut -d' ' -f1 "$OUT/SHA256SUMS")"
 log "packaged $(du -h "$ZIP" | cut -f1) -> $ZIP"
 log "sha256 $SHA"
+fi   # NODE_ONLY != 1
 
 # ---------------------------------------------------------------------------------------------------------
 # 3b. The node on its own — Blazecoin-Core-V<node version>-macos-universal.tar.gz
@@ -344,6 +357,18 @@ if package_node; then
 else
   NODE_SHA=""
   log "WARNING: the standalone node archive was NOT made (see $LOG). The wallet zip above is complete and unaffected."
+fi
+
+if [ "$NODE_ONLY" = "1" ]; then
+  [ -n "$NODE_SHA" ] || { echo "node-only run: the node archive was NOT made — see $LOG" >&2; exit 1; }
+  cat <<EOF
+
+Done (node only, $DAEMON_VER). No wallet was built.
+  $NODE_TGZ
+  size    $(stat -f %z "$NODE_TGZ") bytes
+  sha256  $NODE_SHA  $(basename "$NODE_TGZ")
+EOF
+  exit 0
 fi
 
 # ---------------------------------------------------------------------------------------------------------

@@ -16,10 +16,12 @@ public static class SwapComposition
         var chains = config.Chains.ToDictionary(c => c.Name, c =>
         {
             var rpc = new JsonRpcConnection(http, new RpcSettings(c.RpcUrl, c.CookieFile, c.User, c.Password));
+            // One dialect per node: what the chain client learns of it, the wallet does not ask again.
+            var dialect = new NodeDialect(rpc);
             return new ChainAccess(
                 new ChainProfile(c.Name, c.BlockSpacingSeconds, c.MinConfirmations, c.SpendFeeSatoshis, c.ClaimSafetyBlocks),
-                new RpcChainClient(rpc),
-                new RpcFundingWallet(rpc, c.Wallet, c.FundingFeeRate));
+                new RpcChainClient(rpc, dialect),
+                new RpcFundingWallet(rpc, c.Wallet, c.FundingFeeRate, dialect));
         });
         return Build(new FileSwapJournal(config.Journal), chains, config.Policy ?? new SwapPolicy());
     }
@@ -45,6 +47,7 @@ public static class SwapComposition
             new ListCommand(services.Journal, output),
             new ShowCommand(services.Journal, output),
             new ResumeCommand(services.Engine, output),
+            new RaiseFeeCommand(services.Engine, printer),
         ];
     }
 }

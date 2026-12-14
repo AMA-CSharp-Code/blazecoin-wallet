@@ -79,6 +79,11 @@ A new command is a new class and one line in the composition root.
 A new coin is a `ChainProfile` (block time, confirmations, fee) and, if its node does not speak
 the Bitcoin JSON-RPC, a new chain client. Nothing else changes.
 
+What differs between versions of a Bitcoin-family node is in one class, `Rpc/NodeDialect.cs`: a
+call is tried the current way, the older way is used when the node refuses, and the answer is
+remembered for that node. The chain client and the funding wallet hold no such knowledge, so a
+new quirk of a node is one edit. The node's error codes are named once, in `Rpc/RpcErrorCodes.cs`.
+
 ## The rules it keeps
 
 - **Write, act, read.** A transaction is signed and written to the journal before it is sent.
@@ -89,6 +94,14 @@ the Bitcoin JSON-RPC, a new chain client. Nothing else changes.
   and its hash, key, amount, depth and time left are read from the chain before we fund or
   reveal the secret.
 - **The secret is revealed only by the claim**, and only with enough blocks left for it to confirm.
+  That is asked when the claim is signed and asked again when it is sent: a tool that was stopped
+  in between and comes back too late does not send it, and takes its own refund. The journal
+  records that the claim may have left before the first attempt to send it; from then on the
+  secret may be public, and the claim is sent however late it is.
+- **Our own claim or refund is known by what it pays, not only by its id.** A copy of it with
+  the signature re-encoded has another id; it still completes the swap.
+- **The secret is read from what the node decoded** of the transaction that claimed our
+  contract, so a transaction in a form this tool cannot parse does not hide it.
 - **One secret, one swap; one process per swap.**
 - **No swap on a chain without the timelock rule.** Each node is asked whether CHECKLOCKTIMEVERIFY
   is a block rule there (`getdeploymentinfo`, or `getblockchaininfo` on older nodes) before a swap
@@ -101,6 +114,12 @@ A swap's coins sit in a script, not at a key the wallet seed derives. The journa
 script, the swap's keys and (for the side that starts) the secret. **Without the journal folder
 a swap in progress cannot be claimed or refunded, seed or no seed.** With it, a refund needs no
 wallet at all (tested).
+
+The folder holds private keys in plain text. When the tool creates it, it is made for your
+account alone (on Windows it takes no access from the folder above; elsewhere it is mode 700).
+A folder that already exists is left as it is, and the tool warns at start-up if other accounts
+on the machine can read it. A save is flushed to the disk and so is putting it in place, so an
+entry is not lost to a power cut after the tool has acted on it.
 
 ## Tests
 
@@ -153,7 +172,9 @@ current way first, and the older way is used when the node says it does not know
   `getaddressinfo`; `createrawtransaction` takes its outputs as one object.
 - It reports the timelock rule in an older shape (a list with `reject`), which the tool reads.
 - It cannot give a block with its transactions in full, so each is read by id: the node must run
-  with `txindex=1`. A transaction it cannot give is an error, never skipped.
+  with `txindex=1`. A transaction it cannot give is an error, never skipped. The node is known by
+  the error code it gives for the current call and by then giving the same block the older way,
+  not by the words of its error message.
 - Its regtest makes CHECKLOCKTIMEVERIFY a block rule at block 1,351, like Litecoin's.
 - Fees: its relay fee is 0.001 DOGE per 1,000 bytes. The tests pay 0.01 DOGE for a claim or a
   refund (`spendFeeSatoshis` 1000000) and 0.01 DOGE per 1,000 bytes to fund (`fundingFeeRate` 1000).
@@ -167,7 +188,12 @@ blzatomicswap --config swap.json deliver blzswap1:...          (take in an accep
 blzatomicswap --config swap.json run                           (keep every open swap moving)
 blzatomicswap --config swap.json advance <swap id>             (or one push at a time)
 blzatomicswap --config swap.json list | show <swap id> | resume <swap id>
+blzatomicswap --config swap.json raise-fee <swap id> <satoshis>   (sign a waiting claim or refund again with a higher fee)
 ```
+
+`raise-fee` sends nothing itself: `advance` or `run` then sends the new transaction, in place of
+the old one if that is still unconfirmed. Claims and refunds signal that they may be replaced
+(BIP125). If the first one confirms after all, the swap completes just the same.
 
 A message is one word starting `blzswap1:`, with no quotes or spaces, so it can be pasted into
 any shell or chat. It holds no secret. Taking in the same message twice changes nothing; a
@@ -178,11 +204,25 @@ different message for the same swap is refused. When the tool prints
 `cookieFile` or `user`/`password`, `wallet`, or `"*"` for a node with one unnamed wallet) and its numbers (`blockSpacingSeconds`,
 `minConfirmations`, `spendFeeSatoshis`, `claimSafetyBlocks`).
 
+The node's password travels with every call, so `rpcUrl` must be on this machine (`127.0.0.1`)
+or `https`. Plain `http` to another machine is refused unless that chain sets
+`"allowPlainRemoteRpc": true`; an SSH tunnel is the better answer.
+
 Exit codes: 0 done, 1 could not do it (one line on the error stream says why), 2 not a command.
 
 ## Not done yet
 
 - A public network: Litecoin testnet against a Blazecoin network that has the timelock rules.
-- Lock times are block heights on both chains.
-- Releasing the wallet's coin lock when a swap is abandoned before funding is sent (the node
-  forgets the lock on restart).
+- **Lock times are block heights on both chains, and that is a risk, not a detail.** The side that
+  funds second is safe only if its own refund opens before the other side's in real time. A
+  height is not a time: if the second funder's chain slows down (Blazecoin has gone from 30
+  seconds a block to several minutes when a large miner leaves) while the other chain keeps
+  pace, the first funder's lock can run out first, and it can then take its refund and still
+  claim with the secret. The margin in the policy (12 hours on 24) absorbs ordinary variation
+  only. The answer is lock times as clock times (median time past), which changes the contract
+  and is not built. Until it is, do not use this tool with coins you cannot afford to lose.
+- Two copies of the tool started within the same instant on a proposal are held apart by lock
+  files; two machines sharing one journal folder over a network drive are not.
+- Releasing the wallet's coin lock when a swap is abandoned after its funding transaction was
+  signed but before it is sent (the node forgets the lock on restart). When the signing itself
+  fails, the coins reserved for it are released at once.

@@ -20,11 +20,14 @@ public sealed class SwapEngine : ISwapEngine
     private readonly SwapPolicy _policy;
 
     public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, ISwapSigner signer, SwapPolicy policy)
+        : this(journal, chains, new SwapTransactions(signer), policy) { }
+
+    public SwapEngine(ISwapJournal journal, IReadOnlyDictionary<string, ChainAccess> chains, SwapTransactions transactions, SwapPolicy policy)
     {
         policy.Validate();
         _journal = journal;
         _chains = chains;
-        _transactions = new SwapTransactions(signer);
+        _transactions = transactions;
         _policy = policy;
     }
 
@@ -86,6 +89,56 @@ public sealed class SwapEngine : ISwapEngine
         _journal.Save(entry with { Record = entry.Record with { ParkedReason = null, Rejections = 0 } });
     }
 
+    /// <summary>
+    /// Signs our waiting claim or refund again with a higher fee, for when the first one's fee has
+    /// turned out too low to confirm in time. Nothing is sent here: the new transaction is written
+    /// to the journal, and the next step sends it in place of the old one. Whichever of the two
+    /// confirms, the coins arrive at the same script.
+    /// </summary>
+    public async Task<StepReport> RaiseFeeAsync(string swapId, long feeSat, CancellationToken ct = default)
+    {
+        using var owned = _journal.Own(swapId);
+        var entry = _journal.LoadOpen(swapId);
+        var record = entry.Record;
+        var claim = record.Step == SwapStep.ClaimPrepared;
+        if (!claim && record.Step != SwapStep.RefundPrepared)
+            throw new InvalidOperationException("There is no claim or refund waiting on this swap: nothing to raise the fee of.");
+
+        var leg = claim ? record.Theirs : record.Ours;
+        var chain = _chains.Require(leg.Chain);
+        var oldFee = leg.SpendFeeSat ?? chain.Profile.SpendFeeSatoshis;
+        if (feeSat <= oldFee) throw new ArgumentException($"The fee is {oldFee} satoshis now: a higher one is needed.");
+
+        var view = await ObserveAsync(chain, leg, ct);
+        long value;
+        switch (view.Status)
+        {
+            case OutputStatus.Unspent:
+                value = view.ValueSat;
+                break;
+            case OutputStatus.Spent when view.Spend!.Confirmations == 0 && (view.Spend.TxId == leg.SpendTxId || view.Spend.TxId == leg.ReplacedSpendTxId):
+                // A spend of ours is waiting in the mempool. What the contract holds is what our
+                // latest signed spend pays out plus its fee, whichever of ours is the one waiting.
+                value = SwapFormat.ParseTransaction(leg.SpendTxHex!).Outputs.Sum(o => o.Value.Satoshi) + oldFee;
+                break;
+            default:
+                throw new InvalidOperationException("The contract is not there to be spent (already spent in a block, or not on the chain): the fee cannot be raised.");
+        }
+
+        var replaced = view.Status == OutputStatus.Spent ? view.Spend!.TxId : null;
+        var next = claim
+            ? record with { Rejections = 0, Theirs = Respent(record.Theirs, _transactions.Claim(record, entry.Secrets, value, feeSat, SecretFor(entry, null)), feeSat, replaced) }
+            : record with { Rejections = 0, Ours = Respent(record.Ours, _transactions.Refund(record, entry.Secrets, value, feeSat), feeSat, replaced) };
+        return Saved(entry, next, $"{(claim ? "claim" : "refund")} signed again with a fee of {feeSat} satoshis and written down");
+    }
+
+    private static SwapLeg Respent(SwapLeg leg, Transaction spend, long feeSat, string? replaced) =>
+        leg with { SpendTxHex = spend.ToHex(), SpendTxId = spend.GetHash().ToString(), SpendFeeSat = feeSat, ReplacedSpendTxId = replaced ?? leg.ReplacedSpendTxId };
+
+    private static string SecretFor(SwapEntry entry, string? secretFromChain) =>
+        secretFromChain ?? entry.Record.RevealedSecretHex ?? entry.Secrets.SecretHex
+            ?? throw new InvalidOperationException("No secret to claim with.");
+
     // ---- the steps: each returns the record to write; nothing here has touched the network yet ----
 
     private async Task<SwapRecord> PrepareFundingAsync(SwapEntry entry, ChainAccess ours, long height, CancellationToken ct)
@@ -98,7 +151,7 @@ public sealed class SwapEngine : ISwapEngine
         // The wallet signs and locks the coins; nothing is on the network yet. If we stop before
         // the journal write, the only trace is a coin lock the node forgets on restart.
         var rawHex = await ours.Wallet.PrepareFundingAsync(contractHex, record.Ours.AmountSat, ct);
-        var funding = Transaction.Parse(rawHex, Network.Main);
+        var funding = SwapFormat.ParseTransaction(rawHex);
         var vout = HtlcContract.FindFundingOutput(funding, contract);
         if (vout < 0 || funding.Outputs[vout].Value.Satoshi != record.Ours.AmountSat)
             throw new InvalidOperationException("The wallet's funding transaction does not pay the contract the agreed amount.");
@@ -114,8 +167,7 @@ public sealed class SwapEngine : ISwapEngine
     private SwapRecord PrepareClaim(SwapEntry entry, ChainAccess theirs, LegView theirView, string? secretFromChain)
     {
         var record = entry.Record;
-        var secretHex = secretFromChain ?? record.RevealedSecretHex ?? entry.Secrets.SecretHex
-            ?? throw new InvalidOperationException("No secret to claim with.");
+        var secretHex = SecretFor(entry, secretFromChain);
         // The amount comes from the chain when it shows the output, else from the agreement
         // (the chain refuses a claim whose amount does not match, so a wrong one cannot pay out).
         var value = theirView.Status == OutputStatus.Unspent ? theirView.ValueSat : record.Theirs.AmountSat;
@@ -126,7 +178,9 @@ public sealed class SwapEngine : ISwapEngine
             Step = SwapStep.ClaimPrepared,
             Rejections = 0,
             RevealedSecretHex = secretHex,
-            Theirs = record.Theirs with { SpendTxHex = claim.ToHex(), SpendTxId = claim.GetHash().ToString() },
+            // A secret read off the chain is public already; our own is not until the claim is sent.
+            SecretMayBePublic = record.SecretMayBePublic || secretFromChain is not null,
+            Theirs = record.Theirs with { SpendTxHex = claim.ToHex(), SpendTxId = claim.GetHash().ToString(), SpendFeeSat = theirs.Profile.SpendFeeSatoshis, ReplacedSpendTxId = null },
         };
     }
 
@@ -139,7 +193,7 @@ public sealed class SwapEngine : ISwapEngine
         {
             Step = SwapStep.RefundPrepared,
             Rejections = 0,
-            Ours = record.Ours with { SpendTxHex = refund.ToHex(), SpendTxId = refund.GetHash().ToString() },
+            Ours = record.Ours with { SpendTxHex = refund.ToHex(), SpendTxId = refund.GetHash().ToString(), SpendFeeSat = ours.Profile.SpendFeeSatoshis, ReplacedSpendTxId = null },
         };
     }
 
@@ -152,6 +206,14 @@ public sealed class SwapEngine : ISwapEngine
             SwapTx.Refund => (ours.Client, record.Ours.SpendTxHex!),
             _ => (theirs.Client, record.Theirs.SpendTxHex!),
         };
+        if (tx == SwapTx.Claim && !record.SecretMayBePublic)
+        {
+            // Written before the claim is sent, never after: from here on the secret may be out,
+            // whatever becomes of this process or of the answer.
+            record = record with { SecretMayBePublic = true };
+            entry = entry with { Record = record };
+            _journal.Save(entry);
+        }
         var result = await client.BroadcastAsync(rawHex, ct);
         var name = tx.ToString().ToLowerInvariant();
 

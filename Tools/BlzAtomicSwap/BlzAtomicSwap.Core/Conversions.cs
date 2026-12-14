@@ -26,6 +26,22 @@ public static class Coins
     public static decimal FromSatoshis(long satoshis) => (decimal)satoshis / SatoshisPerCoin;
 }
 
+/// <summary>
+/// The one place that says how a raw transaction is read. Every chain here shares Bitcoin's
+/// transaction format, and nothing address-shaped is ever taken from this network.
+/// </summary>
+public static class SwapFormat
+{
+    public static Network Network => Network.Main;
+    public static Transaction ParseTransaction(string rawHex) => Transaction.Parse(rawHex, Network);
+    /// <summary>The transaction, or null when it is not in a form this tool can read.</summary>
+    public static Transaction? TryParseTransaction(string rawHex)
+    {
+        try { return ParseTransaction(rawHex); }
+        catch (Exception e) when (e is FormatException or EndOfStreamException or ArgumentException) { return null; }
+    }
+}
+
 internal static class Hex
 {
     public static byte[] Decode(string hex) => Encoders.Hex.DecodeData(hex);

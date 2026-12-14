@@ -4,68 +4,73 @@ namespace Blazecoin.AtomicSwap.Rpc;
 
 /// <summary>
 /// The funding wallet on a Bitcoin-family node: one named wallet that pays into contracts and
-/// receives what claims and refunds pay out. It never broadcasts. It also serves older nodes
-/// (a Bitcoin Core 0.14 code base such as Dogecoin Core 1.14): where a call has an older name
-/// the node says "no such method" and the older one is used.
+/// receives what claims and refunds pay out. It never broadcasts. What differs between node
+/// versions is not here: it is in the <see cref="NodeDialect"/>.
 /// </summary>
 /// <param name="wallet">The wallet's name, or <see cref="JsonRpcConnection.OnlyWallet"/> on a node with a single unnamed wallet.</param>
 /// <param name="fundingFeeRate">Fee rate for the funding transaction in satoshis per virtual byte; null lets the wallet choose.</param>
-public sealed class RpcFundingWallet(JsonRpcConnection rpc, string wallet, decimal? fundingFeeRate = null) : IFundingWallet
+/// <param name="dialect">The node's dialect, when one is shared with the chain client; otherwise this wallet learns it for itself.</param>
+public sealed class RpcFundingWallet(JsonRpcConnection rpc, string wallet, decimal? fundingFeeRate = null, NodeDialect? dialect = null) : IFundingWallet
 {
-    /// <summary>The node's code for a method it does not have.</summary>
-    private const int MethodNotFound = -32601;
-    /// <summary>The node's code for an argument of the wrong kind.</summary>
-    private const int WrongType = -3;
     /// <summary>Satoshis per virtual byte to coins per 1,000 virtual bytes: x 1,000 / 100,000,000.</summary>
     private const decimal CoinsPerKvbPerSatPerVb = 0.00001m;
+    /// <summary>How long the release of reserved coins may take. It runs after a failure, so it has a limit of its own.</summary>
+    private static readonly TimeSpan ReleaseLimit = TimeSpan.FromSeconds(15);
+
+    private readonly NodeDialect _dialect = dialect ?? new NodeDialect(rpc);
 
     public async Task<string> PrepareFundingAsync(string contractHex, long amountSat, CancellationToken ct = default)
     {
         var address = (string)(await rpc.CallAsync("decodescript", [contractHex], ct))!["p2sh"]!;
-        string unfunded;
-        try
-        {
-            unfunded = (string)(await rpc.CallAsync("createrawtransaction",
-                [new JsonArray(), new JsonArray(new JsonObject { [address] = Coins.FromSatoshis(amountSat) })], ct))!;
-        }
-        catch (RpcException e) when (e.Code == WrongType)
-        {
-            // Before Bitcoin Core 0.17 the outputs were one object, not a list of them.
-            unfunded = (string)(await rpc.CallAsync("createrawtransaction",
-                [new JsonArray(), new JsonObject { [address] = Coins.FromSatoshis(amountSat) }], ct))!;
-        }
+        var unfunded = await _dialect.CreateUnfundedAsync(address, Coins.FromSatoshis(amountSat), ct);
 
         var options = new JsonObject { ["lockUnspents"] = true };
         // "feeRate" (coins per 1,000 bytes) is the option every node in the family has; "fee_rate" is newer.
         if (fundingFeeRate is { } rate) options["feeRate"] = rate * CoinsPerKvbPerSatPerVb;
         var funded = (string)(await rpc.CallWalletAsync(wallet, "fundrawtransaction", [unfunded, options], ct))!["hex"]!;
 
-        JsonNode? signed;
+        // From here the wallet holds coins reserved for this transaction. If it is not signed, nothing
+        // will ever spend them, and the node would keep them reserved until it restarts: give them back.
         try
         {
-            signed = await rpc.CallWalletAsync(wallet, "signrawtransactionwithwallet", [funded], ct);
+            var signed = await _dialect.SignWithWalletAsync(wallet, funded, ct);
+            if (signed!["complete"]?.GetValue<bool>() != true)
+                throw new InvalidOperationException("The wallet could not sign the funding transaction (is it locked?).");
+            return (string)signed["hex"]!;
         }
-        catch (RpcException e) when (e.Code == MethodNotFound)
+        catch
         {
-            // Before Bitcoin Core 0.17 one call signed with the wallet's keys.
-            signed = await rpc.CallWalletAsync(wallet, "signrawtransaction", [funded], ct);
+            await ReleaseReservedCoinsAsync(funded);
+            throw;
         }
-        if (signed!["complete"]?.GetValue<bool>() != true)
-            throw new InvalidOperationException("The wallet could not sign the funding transaction (is it locked?).");
-        return (string)signed["hex"]!;
     }
 
     public async Task<string> NewPayoutScriptAsync(CancellationToken ct = default)
     {
         var address = (string)(await rpc.CallWalletAsync(wallet, "getnewaddress", [], ct))!;
+        return await _dialect.ScriptOfAddressAsync(wallet, address, ct);
+    }
+
+    /// <summary>
+    /// Unlocks the coins <c>fundrawtransaction</c> reserved for a transaction that will not be sent.
+    /// Every input of the funded transaction is one of them: it was built with none. This never
+    /// throws: the caller is already reporting why the funding failed, and that is the error to
+    /// show. If the node cannot be reached the coins stay reserved until it restarts, as before.
+    /// </summary>
+    private async Task ReleaseReservedCoinsAsync(string fundedHex)
+    {
+        using var limit = new CancellationTokenSource(ReleaseLimit);
         try
         {
-            return (string)(await rpc.CallWalletAsync(wallet, "getaddressinfo", [address], ct))!["scriptPubKey"]!;
+            var decoded = await rpc.CallAsync("decoderawtransaction", [fundedHex], limit.Token);
+            var coins = new JsonArray();
+            foreach (var input in decoded!["vin"]!.AsArray())
+                coins.Add(new JsonObject { ["txid"] = (string)input!["txid"]!, ["vout"] = (int)input["vout"]! });
+            if (coins.Count > 0)
+                await rpc.CallWalletAsync(wallet, "lockunspent", [true, coins], limit.Token);
         }
-        catch (RpcException e) when (e.Code == MethodNotFound)
+        catch (Exception e) when (e is RpcException or HttpRequestException or IOException or OperationCanceledException)
         {
-            // Before Bitcoin Core 0.17 validateaddress gave the script.
-            return (string)(await rpc.CallWalletAsync(wallet, "validateaddress", [address], ct))!["scriptPubKey"]!;
         }
     }
 }

@@ -10,6 +10,10 @@ namespace Blazecoin.AtomicSwap;
 /// either the old entry or the new one, never half of one. Nothing is ever deleted: a finished
 /// swap stays as its record. The folder holds private keys and secrets: it is part of the
 /// wallet's backup, and a swap's coins cannot be recovered from the wallet seed without it.
+/// A folder this class creates is made for the current user alone (<see cref="PrivateFolder"/>);
+/// one that already exists is left as its owner set it. Putting the new file in place is itself
+/// written through to the disk (<see cref="DurableFile"/>), so "saved" still means saved after a
+/// power cut.
 /// </summary>
 public sealed class FileSwapJournal : ISwapJournal
 {
@@ -24,7 +28,7 @@ public sealed class FileSwapJournal : ISwapJournal
     public FileSwapJournal(string folder)
     {
         _folder = folder;
-        Directory.CreateDirectory(folder);
+        PrivateFolder.Create(folder);
     }
 
     public IReadOnlyList<string> ListIds() =>
@@ -40,12 +44,12 @@ public sealed class FileSwapJournal : ISwapJournal
     {
         var path = PathOf(entry.Record.Id);
         var temp = path + ".new";
-        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var stream = PrivateFolder.CreateFile(temp))
         {
             stream.Write(JsonSerializer.SerializeToUtf8Bytes(entry, Json));
             stream.Flush(flushToDisk: true);
         }
-        File.Move(temp, path, overwrite: true);
+        DurableFile.Replace(temp, path);
     }
 
     public IDisposable? TryOwn(string id)

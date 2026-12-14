@@ -75,6 +75,10 @@ public sealed record SwapLeg
     /// <summary>The transaction of ours that spends this contract: the refund on our leg, the claim on theirs.</summary>
     public string? SpendTxHex { get; init; }
     public string? SpendTxId { get; init; }
+    /// <summary>The fee <see cref="SpendTxHex"/> pays; null on entries written before fees could be raised (then it is the chain profile's fee).</summary>
+    public long? SpendFeeSat { get; init; }
+    /// <summary>The spend this one was signed to replace with a higher fee. While that one sits unconfirmed, ours is sent again.</summary>
+    public string? ReplacedSpendTxId { get; init; }
 
     public bool HasOutpoint => FundingTxId is not null && ContractHex is not null;
 }
@@ -100,6 +104,13 @@ public sealed record SwapRecord
     public string? TheirClaimKeyHashHex { get; init; }
     /// <summary>The secret once it is public: read from the chain (participant) or revealed by our claim (initiator).</summary>
     public string? RevealedSecretHex { get; init; }
+    /// <summary>
+    /// True from the moment our claim may have left this machine: it is written BEFORE the first
+    /// attempt to send it. While it is false the secret is known to us alone, and a claim that has
+    /// become too late to be safe is simply not sent. Once true the secret may be public, and the
+    /// only thing left to do with the claim is to keep sending it.
+    /// </summary>
+    public bool SecretMayBePublic { get; init; }
     public SwapStep Step { get; init; }
     public SwapOutcome Outcome { get; init; }
     /// <summary>Set when the tool has stopped acting on this swap and a person must look.</summary>
@@ -128,8 +139,20 @@ public enum OutputStatus
     Spent,
 }
 
-/// <summary>The transaction that spent a contract output. Zero confirmations = still in the mempool.</summary>
-public sealed record SpendView(string TxId, string RawHex, int Confirmations);
+/// <summary>
+/// The transaction that spent a contract output. Zero confirmations = still in the mempool.
+/// <paramref name="ScriptSigHex"/> (the input that spends our output) and
+/// <paramref name="OutputScriptsHex"/> are as the node itself decoded them, when the chain client
+/// can give them: the tool then does not depend on reading another coin's transaction format.
+/// </summary>
+public sealed record SpendView(string TxId, string RawHex, int Confirmations, string? ScriptSigHex = null, IReadOnlyList<string>? OutputScriptsHex = null)
+{
+    // A list is compared by reference: two readings of the same spend must still be equal.
+    public bool Equals(SpendView? other) =>
+        other is not null && TxId == other.TxId && RawHex == other.RawHex && Confirmations == other.Confirmations && ScriptSigHex == other.ScriptSigHex
+        && (OutputScriptsHex ?? []).SequenceEqual(other.OutputScriptsHex ?? []);
+    public override int GetHashCode() => HashCode.Combine(TxId, Confirmations);
+}
 
 /// <summary>What one chain shows about one contract output, read in one pass.</summary>
 public sealed record LegView(long Height, OutputStatus Status, int Confirmations = 0, long ValueSat = 0, string? ScriptPubKeyHex = null, SpendView? Spend = null);

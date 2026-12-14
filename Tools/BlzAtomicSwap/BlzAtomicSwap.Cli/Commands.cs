@@ -160,6 +160,20 @@ public sealed class ShowCommand(ISwapJournal journal, IOutput output) : ICommand
     }
 }
 
+public sealed class RaiseFeeCommand(ISwapEngine engine, StepReportPrinter printer) : ICommand
+{
+    public string Name => "raise-fee";
+    public string Arguments => "<swap id> <fee in satoshis>";
+    public string Help => "sign the waiting claim or refund again with a higher fee; 'advance' or 'run' then sends it";
+    public bool Accepts(int argumentCount) => argumentCount == 2;
+    public async Task RunAsync(IReadOnlyList<string> arguments, CancellationToken ct)
+    {
+        if (!long.TryParse(arguments[1], NumberStyles.None, CultureInfo.InvariantCulture, out var fee) || fee < 1)
+            throw new CliException("The fee is a whole number of satoshis.");
+        printer.Print(await engine.RaiseFeeAsync(arguments[0], fee, ct));
+    }
+}
+
 public sealed class ResumeCommand(ISwapEngine engine, IOutput output) : ICommand
 {
     public string Name => "resume";
