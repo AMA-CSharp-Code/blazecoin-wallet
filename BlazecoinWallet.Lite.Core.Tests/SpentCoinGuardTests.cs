@@ -288,4 +288,40 @@ public class SpentCoinGuardTests
 
         Assert.Equal(SpendStanding.Unknown, rig.Guard.StandingOf(F.TxId(0), 0));
     }
+
+    // ── proven spends and replaced blocks (second review of 2026-12-23) ──
+
+    [Fact]
+    public async Task Proven_spends_are_forgotten_when_blocks_are_replaced_and_asked_about_afresh()
+    {
+        var rig = new Rig();
+        rig.Second.Answer = asked => asked.Any(o => o.TxId == F.TxId(0) && o.Vout == 0) ? [Proof()] : [];
+        await rig.EnsureAsync(Coin(0), Coin(1));
+        Assert.Equal(SpendStanding.Spent, rig.Guard.StandingOf(F.TxId(0), 0));
+        Assert.Equal(SpendStanding.Clear, rig.Guard.StandingOf(F.TxId(1), 0));
+
+        rig.Guard.ForgetProvenSpends();
+
+        Assert.Equal(SpendStanding.Unknown, rig.Guard.StandingOf(F.TxId(0), 0));   // the proof was of a block; not counted, not "proven spent"
+        Assert.Equal(SpendStanding.Clear, rig.Guard.StandingOf(F.TxId(1), 0));     // "no spend shown" was never a proof
+        var calls = rig.Second.Calls;
+        await rig.EnsureAsync(Coin(0), Coin(1));                                   // no time has passed
+        Assert.Equal(calls + 1, rig.Second.Calls);                                 // the forgotten one is asked about at once
+        Assert.Equal(SpendStanding.Spent, rig.Guard.StandingOf(F.TxId(0), 0));     // and a spend that is still there is proven again
+    }
+
+    [Fact]
+    public async Task A_spend_judged_while_blocks_were_being_replaced_is_not_recorded_as_proven()
+    {
+        var rig = new Rig();
+        rig.Second.Answer = _ => [Proof()];
+        rig.Second.Hold = new TaskCompletionSource();
+        var check = rig.Guard.CheckNowAsync(Coin(0));
+        while (rig.Second.Calls == 0) await Task.Yield();                          // the round is under way
+
+        rig.Guard.ForgetProvenSpends();
+        rig.Second.Hold.SetResult();
+
+        Assert.Equal(SpendStanding.Unknown, await check);                          // it looked at the chain as it was
+    }
 }

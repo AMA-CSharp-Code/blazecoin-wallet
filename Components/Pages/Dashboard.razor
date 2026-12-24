@@ -10,6 +10,7 @@
 @inject IWalletContext WalletCtx
 @inject IWalletManager WalletMgr
 @inject ISettingsService Settings
+@inject BlazecoinWallet.Maui.Services.Ownership.IDaemonRecovery DaemonRecovery
 
 <PageTitle>Dashboard - Blazecoin Wallet V2.0</PageTitle>
 
@@ -42,7 +43,7 @@
     }
     else if (_error != null)
     {
-        <DaemonError Message="@_error" OnRetry="LoadDataAsync" />
+        <DaemonError Message="@_error" OnRetry="RetryAsync" OnAskAgain="AskAgainAsync" />
     }
     else
     {
@@ -96,7 +97,7 @@
                         @if (_confirmingRemove)
                         {
                             <div class="active-wallet-confirm">
-                                <small>Permanently delete &quot;@WalletDisplay(_selectedWallet)&quot; and its wallet files from disk? This cannot be undone.</small>
+                                <small>Permanently delete &quot;@WalletDisplay(_selectedWallet)&quot; and its wallet files from disk? The receive addresses and labels saved for it on the Receive page are deleted with it. This cannot be undone.</small>
                                 <div class="active-wallet-confirm-btns">
                                     <button class="btn active-wallet-remove" @onclick="RemoveSelectedAsync" disabled="@_walletBusy">
                                         @(_walletBusy ? "Removing…" : "Delete")
@@ -354,6 +355,15 @@
     };
 
 
+    // Retry on the error panel: first have the node's port looked at afresh if the app had
+    // stopped sending to it (review of 2026-12-23: after the wallet's node died, Retry only
+    // asked again and was refused again, for ever), then load as usual.
+    private async Task RetryAsync()
+    {
+        await DaemonRecovery.RecoverAsync();
+        await LoadDataAsync();
+    }
+
     private async Task LoadDataAsync()
     {
         Console.WriteLine("[Dashboard] LoadDataAsync started");
@@ -413,6 +423,13 @@
         {
             _error = "The Blazecoin daemon isn't responding (request timed out). Make sure it's running, then click Retry.";
         }
+        catch (RpcNotSentException ex)
+        {
+            // Before the HttpRequestException arm (it derives from it): the request was stopped
+            // inside the app, and its message says why and what to do. The "offline ... correct
+            // port" wording around it would not be true (review of 2026-12-23).
+            _error = ex.Message;
+        }
         catch (HttpRequestException ex)
         {
             Console.WriteLine($"[Dashboard] HttpRequestException: {ex.Message}");
@@ -431,11 +448,21 @@
         }
     }
 
+    // The error panel's quiet ask, every few seconds while the panel is on screen: one quiet
+    // refresh, which takes the panel down when the node answers. It never starts anything.
+    private async Task AskAgainAsync()
+    {
+        await RefreshQuietAsync();
+        StateHasChanged();
+    }
+
     // Periodic quiet refresh so the dashboard (especially the Blockchain
     // "Syncing: NN%") tracks the chain instead of staying frozen at the
     // page-load snapshot — that's why its % lagged the footer. No _loading
     // toggle, so no flicker; transient errors keep the last good values
-    // (the footer already surfaces real daemon state).
+    // (the footer already surfaces real daemon state). What goes on screen
+    // after a refresh is QuietRefresh's rule: an answer takes an error panel
+    // down, and a node the app has stopped sending to puts one up.
     private async Task RefreshLoopAsync(CancellationToken ct)
     {
         // Tick every second and refresh once _refreshSecs seconds have elapsed,
@@ -476,10 +503,11 @@
             _blockchainInfo = await blockchainTask;
             _transactions = await transactionsTask;
             _confirmations = _transactions?.FirstOrDefault()?.Confirmations ?? 0;
+            _error = BlazecoinWallet.Maui.Components.QuietRefresh.ErrorAfter(_error, null);
         }
-        catch
+        catch (Exception ex)
         {
-            // Keep last good values; the footer reflects real daemon state.
+            _error = BlazecoinWallet.Maui.Components.QuietRefresh.ErrorAfter(_error, ex);
         }
     }
 

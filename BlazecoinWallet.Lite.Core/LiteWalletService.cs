@@ -61,7 +61,13 @@ public sealed record LiteOwnedUtxo(string Address, LiteChainUtxo Utxo, bool Veri
 /// already spent (bug-bounty report 2026-11-06, sixth round). Not part of any other figure;
 /// shown on its own line, because it says the gateway in use cannot be relied on.</param>
 public sealed record LiteBalanceBreakdown(long Spendable, long ImmatureCoinbase, long UnconfirmedIncoming,
-    long SpendableLegacy = 0, long Unverified = 0, long ProvenSpent = 0);
+    long SpendableLegacy = 0, long Unverified = 0, long ProvenSpent = 0)
+{
+    /// <summary>True when the coins of at least one address could not be read: the figures cover
+    /// what WAS read and may be short. A read that failed used to show as a balance of 0, with
+    /// nothing to tell it from an empty wallet (bug-bounty report 2026-12-23).</summary>
+    public bool Incomplete { get; init; }
+}
 
 /// <summary>What a WIF key holds on-chain — shown before the user commits to a sweep.</summary>
 /// <param name="SpendableSatoshis">Coins PROVEN on the chain and mature — what a sweep moves now.</param>
@@ -74,7 +80,20 @@ public sealed record LiteBalanceBreakdown(long Spendable, long ImmatureCoinbase,
 /// <param name="UnverifiedReason">Why the last unproven coin failed its check.</param>
 public sealed record LiteWifCheck(bool Valid, string? Error, string? Address,
     long SpendableSatoshis, long ImmatureSatoshis, int UtxoCount,
-    long UnverifiedSatoshis = 0, long UnconfirmedSatoshis = 0, string? UnverifiedReason = null);
+    long UnverifiedSatoshis = 0, long UnconfirmedSatoshis = 0, string? UnverifiedReason = null)
+{
+    /// <summary>Confirmed coins listed for the key beyond what ONE sweep can carry (bug-bounty report 2026-12-23).
+    /// They wait for the next sweep and were NOT examined: from a gateway the figure is what is listed, not
+    /// what is proven. Its own figure, not part of <see cref="UnverifiedSatoshis"/>: it used to be added there,
+    /// so the page said of coins that merely did not fit that they "could not be verified against the chain".</summary>
+    public long BeyondOneSweepSatoshis { get; init; }
+
+    /// <summary>True when the key is good and its coins could NOT be read: nobody answered, or not with a
+    /// listing (review of 2026-12-23). Every figure here is then zero for want of an answer, not because the
+    /// key holds nothing, and <see cref="Error"/> says so — the page used to read "Recoverable now 0 … This
+    /// key holds no spendable coins right now" with every gateway down.</summary>
+    public bool CoinsNotRead { get; init; }
+}
 
 /// <summary>A transaction fetched by id for display.</summary>
 /// <param name="Details">The decoded transaction; null when it could not be fetched or decoded,
@@ -101,8 +120,43 @@ public interface IWalletUtxoSource
     /// <summary>Txids this session broadcast itself — how a watcher tells our own change
     /// landing back from a genuine incoming payment.</summary>
     IReadOnlyCollection<string> SessionSentTxIds { get; }
-    /// <summary>Every unspent output across every revealed address, immature included.</summary>
-    Task<IReadOnlyList<LiteOwnedUtxo>> GetAllUtxosAsync(CancellationToken ct = default);
+    /// <summary>Every unspent output across every revealed address, immature included — and
+    /// whether every address could be read (<see cref="LiteCoinRead.Complete"/>).</summary>
+    Task<LiteCoinRead> ReadAllUtxosAsync(CancellationToken ct = default);
+    /// <summary>Which unlocked wallet this is: a number that changes whenever the wallet is locked,
+    /// forgotten, unlocked again or replaced by another. What a watcher has seen belongs to ONE such
+    /// session (review of 2026-12-23).</summary>
+    int WalletSession { get; }
+    /// <summary>True while the wallet is reading its coins for something the user is waiting on
+    /// ("send everything", the move to post-quantum). A watcher's poll would spend the same read
+    /// allowance at the gateway, so it stands aside for that moment (second review of 2026-12-23).</summary>
+    bool ReadingForUser { get; }
+}
+
+/// <summary>What one read of the wallet's coins came to.</summary>
+/// <param name="Coins">The coins of the addresses that could be read.</param>
+/// <param name="Complete">False when the coins of at least one address could NOT be read: the
+/// source did not answer, or not with a listing. <paramref name="Coins"/> is then part of the
+/// wallet at most, and a coin's absence from it says nothing — a failed read is not an empty
+/// wallet (bug-bounty report 2026-12-23).</param>
+public sealed record LiteCoinRead(IReadOnlyList<LiteOwnedUtxo> Coins, bool Complete)
+{
+    /// <summary>The addresses whose coins could not be read, when the source can name them; empty for
+    /// a whole read. A watcher uses it to tell an address it has never read from one it has (review of
+    /// 2026-12-23).</summary>
+    public IReadOnlyCollection<string> UnreadAddresses { get; init; } = [];
+
+    /// <summary>The addresses this read DID reach, whether or not they hold a coin. A watcher takes
+    /// an address's baseline the first time a read reaches it, so it has to know which those are:
+    /// addresses join a wallet while it is being watched (second review of 2026-12-23).</summary>
+    public IReadOnlyCollection<string> ReadAddresses { get; init; } = [];
+
+    /// <summary>The addresses this wallet session revealed FOR THE USER as new — "show me a new
+    /// address" — and itself saw empty at that moment. Nothing on one of them can be older than
+    /// the reveal, so the first read of it has no baseline to take: what it holds is a payment
+    /// arriving. Every other address that joins (found by a restore, loaded at unlock, reached
+    /// by the look-ahead, first used for change) may have history, and is not here.</summary>
+    public IReadOnlyCollection<string> FreshAddresses { get; init; } = [];
 }
 
 /// <summary>
@@ -133,7 +187,26 @@ public sealed class LiteWalletService : IWalletUtxoSource
     // What is made of the rows a gateway lists — the checks, the one "can be spent" rule, maturity,
     // and the remembered proven coins (audit 2026-11-09: this class only orchestrates them).
     private readonly ReadPathVerification _readPath;
-    private LiteHdWallet? _wallet;
+    private readonly IUtxoLookup? _utxoLookup;   // null → the reader alone, which cannot tell a failed read from no coins
+    private LiteHdWallet? _unlocked;
+    private int _walletSession;
+
+    /// <summary>The unlocked wallet. EVERY change of it — locked, forgotten, unlocked again, another
+    /// restored over it — starts a new <see cref="WalletSession"/>, here in the one place it is set, so
+    /// no path that swaps the wallet can leave what was seen of the last one standing (review of
+    /// 2026-12-23: after "Forget wallet" and a restore, the payment watcher still held the forgotten
+    /// wallet's coins as its baseline).</summary>
+    private LiteHdWallet? _wallet
+    {
+        get => _unlocked;
+        set { _unlocked = value; Interlocked.Increment(ref _walletSession); _fresh.Clear(); }
+    }
+
+    // Addresses this wallet session revealed for the user as new and saw empty (LiteCoinRead.FreshAddresses).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _fresh = new(StringComparer.Ordinal);
+
+    /// <inheritdoc />
+    public int WalletSession => Volatile.Read(ref _walletSession);
 
     /// <summary>The words shown for a coin a second gateway proved was already spent.</summary>
     internal const string SpentElsewhereMessage = ReadPathVerification.SpentElsewhereMessage;
@@ -159,14 +232,19 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// authoritative (and which has no verifier either).</param>
     /// <param name="addressUsage">Who restore discovery's "has this address been used?" is put to
     /// besides the reader (<see cref="IAddressUsageCrossCheck"/>); null on the same terms.</param>
+    /// <param name="utxoLookup">Who the wallet's own coins are read from when a read that FAILED
+    /// must be told from one that found nothing (<see cref="IUtxoLookup"/>; bug-bounty report
+    /// 2026-12-23). Null → the reader alone, whose every answer is then taken as an answer.</param>
     public LiteWalletService(ISeedVault vault, IChainReader reader, ITxRelay relay,
         IP2PBroadcaster? p2pFallback = null, IReadOnlyList<string>? p2pNodes = null,
         LiteTxVerifier? verifier = null, IWalletStateStore? stateStore = null,
         HeaderChainSync? headerSync = null,
-        ISpendCrossCheck? spendCrossCheck = null, IAddressUsageCrossCheck? addressUsage = null)
+        ISpendCrossCheck? spendCrossCheck = null, IAddressUsageCrossCheck? addressUsage = null,
+        IUtxoLookup? utxoLookup = null)
         : this(vault, reader, relay, p2pFallback, p2pNodes, verifier, stateStore, headerSync, addressUsage,
             verifier == null ? null : new ChainCheckQueue(),
-            verifier == null || spendCrossCheck == null ? null : new SpentCoinGuard(spendCrossCheck, verifier))
+            verifier == null || spendCrossCheck == null ? null : new SpentCoinGuard(spendCrossCheck, verifier),
+            utxoLookup)
     { }
 
     /// <summary>The same, with the read-path collaborators handed in already built — how a test
@@ -176,10 +254,12 @@ public sealed class LiteWalletService : IWalletUtxoSource
     internal LiteWalletService(ISeedVault vault, IChainReader reader, ITxRelay relay,
         IP2PBroadcaster? p2pFallback, IReadOnlyList<string>? p2pNodes,
         LiteTxVerifier? verifier, IWalletStateStore? stateStore, HeaderChainSync? headerSync,
-        IAddressUsageCrossCheck? addressUsage, ChainCheckQueue? checks, SpentCoinGuard? spends)
+        IAddressUsageCrossCheck? addressUsage, ChainCheckQueue? checks, SpentCoinGuard? spends,
+        IUtxoLookup? utxoLookup = null)
     {
         _vault = vault;
         _reader = reader;
+        _utxoLookup = utxoLookup;
         _stateStore = stateStore ?? new InMemoryWalletStateStore();
         _rotation = new AddressRotation(reader, _stateStore, verifier, addressUsage);
         _pipeline = new LiteSendPipeline(relay, p2pFallback, p2pNodes, verifier);
@@ -219,8 +299,9 @@ public sealed class LiteWalletService : IWalletUtxoSource
         IP2PBroadcaster? p2pFallback = null, IReadOnlyList<string>? p2pNodes = null,
         LiteTxVerifier? verifier = null, IWalletStateStore? stateStore = null,
         HeaderChainSync? headerSync = null,
-        ISpendCrossCheck? spendCrossCheck = null, IAddressUsageCrossCheck? addressUsage = null)
-        : this(vault, data, data, p2pFallback, p2pNodes, verifier, stateStore, headerSync, spendCrossCheck, addressUsage) { }
+        ISpendCrossCheck? spendCrossCheck = null, IAddressUsageCrossCheck? addressUsage = null,
+        IUtxoLookup? utxoLookup = null)
+        : this(vault, data, data, p2pFallback, p2pNodes, verifier, stateStore, headerSync, spendCrossCheck, addressUsage, utxoLookup) { }
 
     /// <summary>The height verified by proof-of-work header sync (0 when unavailable) — the UI
     /// can surface "verified to N" so a user sees the maturity gate isn't just gateway-trusted.</summary>
@@ -230,17 +311,34 @@ public sealed class LiteWalletService : IWalletUtxoSource
     // Until H_Q is chosen AND reached, a BQ address must not be paid (the coin would park
     // until the fork), a P2PQH coin must not be spent (every node rejects it), and no BQ
     // receive address is offered. The gate is a wallet-side courtesy — the daemon enforces
-    // the real rule — so a gateway-claimed tip is good enough to open it.
+    // the real rule. What opens it is what the wallet KNOWS of the tip (KnownTipHeight): never
+    // a gateway's unproven figure.
 
     /// <summary>H_Q as this wallet knows it (the chain constant; settable so the test suite
     /// can exercise the post-activation paths before the height is chosen).</summary>
     internal long? PqActivationHeight { get; set; } = BlazecoinChain.PqSigActivationHeight;
 
-    private long _observedTip; // best tip seen in utxo reads (blockHeight + confirmations − 1)
+    private long _observedTip; // best tip the user's OWN NODE has shown in the coins it lists (blockHeight + confirmations − 1)
 
-    /// <summary>The highest chain tip this wallet has evidence of: the PoW-verified header tip
-    /// when header sync runs, else the tip implied by the newest confirmed coin it has read.</summary>
-    public long KnownTipHeight => Math.Max(VerifiedTipHeight, Volatile.Read(ref _observedTip));
+    /// <summary>
+    /// A height the chain is known to have reached because the app itself ships proof of it: the
+    /// header checkpoint built into this version (<see cref="HeaderChainSync.MainnetCheckpoint"/>).
+    /// It is a fact of the build, not anybody's answer, so it holds in every mode — a gateway, the
+    /// user's own node, a head that syncs no headers — and before anything has been read. On
+    /// mainnet it is above the post-quantum fork's height, so the fork is known to be active with
+    /// no question put to anyone (review of 2026-12-23: a new wallet used to have to ask its node,
+    /// waiting up to a minute on one that was not there, and took a gateway's unproven heights as
+    /// evidence of the tip). The composition root sets it for every head (<c>AddLiteWallet</c>); a
+    /// service built by hand has none, as for a chain that ships no checkpoint.
+    /// </summary>
+    public long ShippedCheckpointHeight { get; init; }
+
+    /// <summary>The highest chain tip this wallet knows of: the checkpoint the app ships, the
+    /// PoW-verified header tip when header sync runs, and — on the user's own node, whose word is
+    /// authoritative — the tip implied by the newest confirmed coin it has listed (the wallet's
+    /// own, or an old key's being recovered).</summary>
+    public long KnownTipHeight =>
+        Math.Max(ShippedCheckpointHeight, Math.Max(VerifiedTipHeight, Interlocked.Read(ref _observedTip)));
 
     /// <summary>True once the post-quantum fork has an activation height AND the known tip has reached it.</summary>
     public bool PqActivated => PqActivationHeight is long h && KnownTipHeight >= h;
@@ -251,23 +349,37 @@ public sealed class LiteWalletService : IWalletUtxoSource
         ? $"Post-quantum (BQ…) addresses become available after the post-quantum fork activates at block {h:N0}."
         : "Post-quantum (BQ…) addresses become available after the post-quantum fork; its activation height hasn't been set yet.";
 
-    /// <summary>Activation check that first learns the tip if it hasn't yet (one utxo sweep) —
-    /// for pages that ask before any balance read has happened.</summary>
+    /// <summary>Activation check that first learns the tip if it hasn't yet (one utxo sweep of
+    /// the user's own node) — for pages that ask before any balance read has happened. With the
+    /// shipped checkpoint above the fork it answers at once, and nobody is asked.</summary>
     public async Task<bool> IsPqActivatedAsync(CancellationToken ct = default)
     {
         if (PqActivationHeight == null) return false;
-        if (PqActivated) return true;
+        if (PqActivated || !SourceIsAuthoritative) return PqActivated;   // a gateway's rows would say nothing
         await ReadOwnedUtxosAsync(ct);   // tip evidence only — nothing here counts a coin
         return PqActivated;
     }
 
+    /// <summary>True for the user's own node (no verifier): what it lists is not a claim to be checked.</summary>
+    private bool SourceIsAuthoritative => _verifier == null;
+
+    /// <summary>
+    /// Learns the tip from confirmed coins the user's OWN NODE lists. A gateway's rows teach
+    /// nothing (review of 2026-12-23): their heights and confirmation counts are unproven, and one
+    /// row saying "height 9,000,000" used to move the wallet's idea of the tip.
+    /// The tip only ever rises — evidence of a lower one is not evidence against a higher — and
+    /// that holds when two reads finish at once.
+    /// </summary>
     private void ObserveTip(IEnumerable<LiteChainUtxo> utxos)
     {
+        if (!SourceIsAuthoritative) return;
         long tip = 0;
         foreach (var u in utxos)
             if (u.Confirmations > 0 && u.BlockHeight > 0)
                 tip = Math.Max(tip, u.BlockHeight + u.Confirmations - 1);
-        if (tip > Volatile.Read(ref _observedTip)) Volatile.Write(ref _observedTip, tip);
+        long seen;
+        while (tip > (seen = Interlocked.Read(ref _observedTip)))
+            if (Interlocked.CompareExchange(ref _observedTip, tip, seen) == seen) break;
     }
 
     /// <summary>The newest revealed post-quantum (BQ…) receive address, or null when none has
@@ -286,7 +398,24 @@ public sealed class LiteWalletService : IWalletUtxoSource
     {
         var wallet = RequireWallet();
         if (!await IsPqActivatedAsync(ct)) return (false, PqUnavailableReason);
-        return await _rotation.RevealNextPqAsync(wallet, ct);
+        var revealed = await _rotation.RevealNextPqAsync(wallet, ct);
+        if (revealed.Ok && PqAddress is { } address) await NoteRevealedAsNewAsync(address, ct);
+        return revealed;
+    }
+
+    /// <summary>
+    /// Records an address the USER has just asked for as fresh — if the wallet, looking now, sees
+    /// it empty (second review of 2026-12-23). Whatever turns up on such an address is a payment
+    /// arriving, and the payment watcher announces it on the first read; every other address that
+    /// joins the wallet is taken to have history, and its first read is silent. Looked at, not
+    /// assumed: the same phrase in another wallet may have used the "next" address already, and
+    /// an address that could not be read is not called fresh.
+    /// </summary>
+    private async Task NoteRevealedAsNewAsync(string address, CancellationToken ct)
+    {
+        var session = WalletSession;
+        var listing = await LookUpUtxosAsync(address, ct);
+        if (listing.Answered && listing.Coins.Count == 0 && session == WalletSession) _fresh[address] = 0;
     }
 
     /// <summary>
@@ -519,8 +648,12 @@ public sealed class LiteWalletService : IWalletUtxoSource
 
     /// <summary>Reveals the next fresh receive address (rotation). See
     /// <see cref="AddressRotation.RevealNextAsync"/> for the gap-limit discipline.</summary>
-    public Task<(bool Ok, string? Error)> RevealNextAddressAsync(CancellationToken ct = default)
-        => _rotation.RevealNextAsync(RequireWallet(), ct);
+    public async Task<(bool Ok, string? Error)> RevealNextAddressAsync(CancellationToken ct = default)
+    {
+        var revealed = await _rotation.RevealNextAsync(RequireWallet(), ct);
+        if (revealed.Ok) await NoteRevealedAsNewAsync(Address, ct);
+        return revealed;
+    }
 
     /// <summary>Aggregated on-chain summary across every revealed address; null when none
     /// has ever been seen on-chain.</summary>
@@ -531,11 +664,12 @@ public sealed class LiteWalletService : IWalletUtxoSource
         {
             var s = await _reader.GetAddressAsync(address, ct);
             if (s == null) continue;
+            // The source's own figures, added so that no set of them can wrap round (review of 2026-12-23).
             total = total == null ? s : new LiteAddressSummary(
-                total.Balance + s.Balance,
-                total.TotalReceived + s.TotalReceived,
-                total.TotalSent + s.TotalSent,
-                total.TxCount + s.TxCount);
+                Satoshis.Add(total.Balance, s.Balance),
+                Satoshis.AddUncapped(total.TotalReceived, s.TotalReceived),
+                Satoshis.AddUncapped(total.TotalSent, s.TotalSent),
+                (int)Math.Min((long)total.TxCount + s.TxCount, int.MaxValue));
         }
         return total;
     }
@@ -573,7 +707,7 @@ public sealed class LiteWalletService : IWalletUtxoSource
             foreach (var e in await _reader.GetHistoryAsync(address, 1, fetch, ct))
             {
                 merged[e.TxId] = merged.TryGetValue(e.TxId, out var prior)
-                    ? prior with { Amount = prior.Amount + e.Amount }
+                    ? prior with { Amount = Satoshis.Add(prior.Amount, e.Amount) }
                     : e;
             }
         }
@@ -590,7 +724,7 @@ public sealed class LiteWalletService : IWalletUtxoSource
 
     /// <summary>Spendable satoshis right now: unspent, and past maturity if coinbase.</summary>
     public async Task<long> GetSpendableAsync(CancellationToken ct = default)
-        => (await GetSpendableUtxosAsync(ct)).Sum(u => u.Utxo.Amount);
+        => Satoshis.Sum((await GetSpendableUtxosAsync(ct)).Select(u => u.Utxo.Amount));
 
     /// <summary>
     /// The split behind the Balance card, from ONE utxo sweep — so the card can say WHY
@@ -603,20 +737,25 @@ public sealed class LiteWalletService : IWalletUtxoSource
     public async Task<LiteBalanceBreakdown> GetBalanceBreakdownAsync(CancellationToken ct = default)
     {
         long spendable = 0, immature = 0, incoming = 0, legacy = 0, unverified = 0, provenSpent = 0;
-        foreach (var u in await GetAllUtxosAsync(ct))
+        var read = await ReadAllUtxosAsync(ct);
+        foreach (var u in read.Coins)
         {
             var conf = TrustedConfirmations(u.Utxo);
-            if (conf == 0) incoming += u.Utxo.Amount;           // nothing to prove until it is mined
-            else if (u.ProvenSpent) provenSpent += u.Utxo.Amount;   // listed, and proven gone
-            else if (!u.Verified) unverified += u.Utxo.Amount;  // the gateway's claim, not money
+            // Each total is held to the money there is (Satoshis.Add): the rows not proven are a
+            // gateway's figures, and a plain sum of them wrapped round (review of 2026-12-23).
+            if (conf == 0) incoming = Satoshis.Add(incoming, u.Utxo.Amount);           // nothing to prove until it is mined
+            else if (u.ProvenSpent) provenSpent = Satoshis.Add(provenSpent, u.Utxo.Amount);   // listed, and proven gone
+            else if (!u.Verified) unverified = Satoshis.Add(unverified, u.Utxo.Amount);  // the gateway's claim, not money
             else if (IsMature(u))
             {
-                spendable += u.Utxo.Amount;
-                if (!Pq.PqAddress.IsValid(u.Address)) legacy += u.Utxo.Amount;
+                spendable = Satoshis.Add(spendable, u.Utxo.Amount);
+                if (!Pq.PqAddress.IsValid(u.Address)) legacy = Satoshis.Add(legacy, u.Utxo.Amount);
             }
-            else immature += u.Utxo.Amount;   // a confirmed coinbase still ripening
+            else immature = Satoshis.Add(immature, u.Utxo.Amount);   // a confirmed coinbase still ripening
         }
-        return new LiteBalanceBreakdown(spendable, immature, incoming, legacy, unverified, provenSpent);
+        // Says when some address could not be read: the figures are then what was read, not
+        // the wallet (bug-bounty report 2026-12-23).
+        return new LiteBalanceBreakdown(spendable, immature, incoming, legacy, unverified, provenSpent) { Incomplete = !read.Complete };
     }
 
     // ── Address look-ahead ───────────────────────────────────────────────────────────────
@@ -664,15 +803,16 @@ public sealed class LiteWalletService : IWalletUtxoSource
     // let a rapid second send re-select the just-spent inputs (a guaranteed conflict at
     // broadcast). Same idea as SessionSentTxIds, applied to inputs instead of txids.
     //
-    // Self-cleaning: when a fetch no longer contains a tracked outpoint the gateway has caught
-    // up and the entry is dropped. TTL backstop: if a "successful" broadcast in fact never
+    // Self-cleaning: when a WHOLE fetch no longer contains a tracked outpoint the gateway has
+    // caught up and the entry is dropped (PendingSpentLapsed; a read that failed proves no
+    // such thing). TTL backstop: if a "successful" broadcast in fact never
     // propagated, the coins would otherwise be hidden forever — after PendingSpentTtl we stop
     // filtering and let the gateway's answer stand (blocks are 30 s; 2 min is generous).
     internal static readonly TimeSpan PendingSpentTtl = TimeSpan.FromMinutes(2);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _pendingSpent =
         new(StringComparer.OrdinalIgnoreCase);
 
-    private static string OutpointKey(string txId, int vout) => $"{txId}:{vout}";
+    private static string OutpointKey(string txId, int vout) => LiteOutpoint.Key(txId, vout);
 
     private void MarkPendingSpent(IEnumerable<LiteUtxo> inputs)
     {
@@ -701,44 +841,120 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// <see cref="LiteOwnedUtxo.ProvenSpent"/>.</para>
     /// </summary>
     public async Task<IReadOnlyList<LiteOwnedUtxo>> GetAllUtxosAsync(CancellationToken ct = default)
+        => (await ReadAllUtxosAsync(ct)).Coins;
+
+    /// <summary>
+    /// <see cref="GetAllUtxosAsync"/> for a caller that must know whether the read was WHOLE
+    /// (<see cref="LiteCoinRead.Complete"/>; bug-bounty report 2026-12-23): the payment watcher,
+    /// the balance card and a send, for which "that address could not be read" and "that address
+    /// holds nothing" are different facts.
+    /// </summary>
+    public async Task<LiteCoinRead> ReadAllUtxosAsync(CancellationToken ct = default)
+        => (await ReadAsync(forUser: false, ct)).Read;
+
+    private async Task<(LiteCoinRead Read, bool SlowedDown)> ReadAsync(bool forUser, CancellationToken ct)
     {
         StartLookAhead();
-        var owned = await ReadOwnedUtxosAsync(ct);
+        var owned = await ReadOwnedUtxosAsync(ct, forUser);
         // Proven, put to a second gateway, and remembered: ReadPathVerification (a pass-through
         // for the user's own node, whose word is authoritative).
-        return await _readPath.MarkCoinsAsync(owned, _wallet, ct);
+        var read = new LiteCoinRead(await _readPath.MarkCoinsAsync(owned.Rows, _wallet, ct, owned.Unread), owned.Unread.Count == 0)
+        {
+            UnreadAddresses = owned.Unread,
+            ReadAddresses = owned.Reached,
+            FreshAddresses = _fresh.Keys.ToList(),
+        };
+        return (read, owned.SlowedDown);
     }
+
+    // ── A read the user is waiting on ─────────────────────────────────────────────────────
+    // "Send everything" and the move to post-quantum speak of EVERYTHING the wallet holds, so they
+    // need every address read. They used to refuse whenever one could not be (review of
+    // 2026-12-23), and a wallet of many addresses meets that all the time: the gateway allows 240
+    // reads a minute, its "slow down" is not taken to another gateway, and each refusal asked the
+    // user to "try again in a moment", which spent the same allowance again (second review). So
+    // such a read goes back for the addresses it missed, and ONLY those, waiting as long as the
+    // gateway says (PacedReread), and the payment watcher's own polls stand aside meanwhile.
+    private readonly PacedReread _reread = new();
+    private int _userReads;
+
+    /// <inheritdoc />
+    public bool ReadingForUser => Volatile.Read(ref _userReads) > 0;
+
+    /// <summary>How a paced re-read waits — a test hands in its own clock.</summary>
+    internal Func<TimeSpan, CancellationToken, Task> RereadPause { get => _reread.Pause; set => _reread.Pause = value; }
+
+    private async Task<(LiteCoinRead Read, bool SlowedDown)> ReadForUserAsync(CancellationToken ct)
+    {
+        Interlocked.Increment(ref _userReads);
+        try { return await ReadAsync(forUser: true, ct); }
+        finally { Interlocked.Decrement(ref _userReads); }
+    }
+
+    /// <summary>What to say when addresses still could not be read after going back for them: the
+    /// true reason, and what to do. A gateway holding the wallet back is not a bad connection, and
+    /// trying again at once only uses the same allowance.</summary>
+    private string StillUnreadMessage(LiteCoinRead read, bool slowedDown) => slowedDown
+        ? $"The gateway limits how fast a wallet may read its coins, and {read.UnreadAddresses.Count} of this wallet's " +
+          $"{read.UnreadAddresses.Count + read.ReadAddresses.Count} addresses could still not be read after waiting. Nothing was sent or moved. " +
+          "Wait a minute before trying again (sooner only uses up the same allowance), or send a set amount, which needs only the coins that were read."
+        : CoinReadFailedMessage;
+
+    /// <summary>One address's coins as the source lists them, with a read that failed told apart
+    /// from an address that holds nothing where the source can tell (<see cref="IUtxoLookup"/>).</summary>
+    private async Task<UtxoLookup> LookUpUtxosAsync(string address, CancellationToken ct) =>
+        _utxoLookup != null
+            ? await _utxoLookup.LookUpUtxosAsync(address, ct)
+            : new(true, await _reader.GetUtxosAsync(address, ct));
+
+    /// <param name="Unread">The addresses whose listing could not be had (none: a whole read).</param>
+    /// <param name="Reached">The addresses whose listing was had and whose coins are the wallet's.</param>
+    /// <param name="SlowedDown">An address is unread because the source said "slow down".</param>
+    private sealed record OwnedRows(List<LiteOwnedUtxo> Rows, List<string> Unread, List<string> Reached, bool SlowedDown);
 
     /// <summary>The gateway's rows as served — owned outputs minus this session's just-spent
     /// ones. NOTHING here is proven; callers that count coins go through
     /// <see cref="GetAllUtxosAsync"/>.</summary>
-    private async Task<List<LiteOwnedUtxo>> ReadOwnedUtxosAsync(CancellationToken ct)
+    /// <param name="forUser">The user is waiting on this read: go back, paced, for the addresses
+    /// that could not be read (<see cref="PacedReread"/>).</param>
+    private async Task<OwnedRows> ReadOwnedUtxosAsync(CancellationToken ct, bool forUser = false)
     {
         // Advance the PoW-verified tip in the background (self-throttled; no-op without a feed)
         // so the maturity clamp below sharpens over time without blocking the balance read.
         _ = _headerSync?.SyncAsync(CancellationToken.None);
 
         var wallet = RequireWallet();
-        var owned = new List<LiteOwnedUtxo>();
-        foreach (var address in Addresses.Concat(_rotation.UsedChangeAddresses(wallet))) // receive + used change
-            owned.AddRange((await _reader.GetUtxosAsync(address, ct)).Select(u => new LiteOwnedUtxo(address, u)));
+        var legacy = Addresses.Concat(_rotation.UsedChangeAddresses(wallet)).ToList(); // receive + used change
+        // The post-quantum addresses too once the fork has a height — their coins are tip evidence
+        // as well (on the user's own node — see ObserveTip), which matters for a wallet whose coins
+        // are ALL on BQ… (the state "Move to post-quantum" leads to): reading only legacy coins
+        // first would never learn the tip, never open the gate, and hide the whole balance.
+        // BQ coins are OWNED only once the gate is open.
+        var postQuantum = PqActivationHeight != null && _rotation.PqRevealedCount > 0
+            ? _rotation.PqAddresses(wallet).ToList()
+            : [];
 
-        // The coins read tell us the tip (when header sync is unavailable). Read the post-quantum
-        // addresses too once the fork has a height — their coins are tip evidence as well, which
-        // matters for a wallet whose coins are ALL on BQ… (the state "Move to post-quantum" leads
-        // to): reading only legacy coins first would never learn the tip, never open the gate,
-        // and hide the whole balance. BQ coins are OWNED only once the gate is open.
+        var listings = new Dictionary<string, UtxoLookup>(StringComparer.Ordinal);
+        foreach (var address in legacy.Concat(postQuantum))
+            listings[address] = await LookUpUtxosAsync(address, ct);
+        if (forUser) await _reread.RunAsync(listings, LookUpUtxosAsync, ct);
+
+        List<LiteOwnedUtxo> RowsOf(List<string> addresses) =>
+            addresses.SelectMany(address => listings[address].Coins.Select(u => new LiteOwnedUtxo(address, u))).ToList();
+        var owned = RowsOf(legacy);
         ObserveTip(owned.Select(u => u.Utxo));
-        if (PqActivationHeight != null && _rotation.PqRevealedCount > 0)
-        {
-            var pqOwned = new List<LiteOwnedUtxo>();
-            foreach (var address in _rotation.PqAddresses(wallet))
-                pqOwned.AddRange((await _reader.GetUtxosAsync(address, ct)).Select(u => new LiteOwnedUtxo(address, u)));
-            ObserveTip(pqOwned.Select(u => u.Utxo));
-            if (PqActivated) owned.AddRange(pqOwned);
-        }
+        var pqOwned = RowsOf(postQuantum);
+        ObserveTip(pqOwned.Select(u => u.Utxo));
+        var counted = PqActivated ? legacy.Concat(postQuantum).ToList() : legacy;
+        if (PqActivated) owned.AddRange(pqOwned);
 
-        if (_pendingSpent.IsEmpty) return owned;
+        // A post-quantum address that could not be read leaves the read short as well: its coins
+        // may be owned, and they are the tip evidence that says whether they are.
+        var unread = legacy.Concat(postQuantum).Where(address => !listings[address].Answered).ToList();
+        var reached = counted.Where(address => listings[address].Answered).ToList();
+        var slowedDown = unread.Any(address => listings[address].SlowDown);
+
+        if (_pendingSpent.IsEmpty) return new(owned, unread, reached, slowedDown);
 
         // Reconcile the overlay against this fresh gateway view, then filter with what's left.
         var now = DateTime.UtcNow;
@@ -746,13 +962,24 @@ public sealed class LiteWalletService : IWalletUtxoSource
                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, markedAt) in _pendingSpent)
         {
-            if (!present.Contains(key) || now - markedAt > PendingSpentTtl)
+            if (PendingSpentLapsed(listed: present.Contains(key), readComplete: unread.Count == 0, age: now - markedAt))
                 _pendingSpent.TryRemove(key, out _);
         }
-        return _pendingSpent.IsEmpty
+        return new(_pendingSpent.IsEmpty
             ? owned
-            : owned.Where(u => !_pendingSpent.ContainsKey(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex))).ToList();
+            : owned.Where(u => !_pendingSpent.ContainsKey(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex))).ToList(), unread, reached, slowedDown);
     }
+
+    /// <summary>
+    /// When a just-spent coin stops being kept out of reads: the gateway's view has caught up
+    /// with the spend — a WHOLE read that no longer lists the coin — or the backstop time is up.
+    /// A read that failed for any address lists nothing for it, and that used to pass for
+    /// "caught up" (found while checking bug-bounty report 2026-12-23): after one failed read the
+    /// coins this session had just spent counted as spendable again while the gateway still
+    /// listed them, were announced as received, and a second send could pick them as inputs.
+    /// </summary>
+    internal static bool PendingSpentLapsed(bool listed, bool readComplete, TimeSpan age) =>
+        (readComplete && !listed) || age > PendingSpentTtl;
 
     private async Task<List<LiteOwnedUtxo>> GetSpendableUtxosAsync(CancellationToken ct)
         // Coinbase needs full maturity; everything else needs ≥1 confirmation. Confirmations are
@@ -762,10 +989,10 @@ public sealed class LiteWalletService : IWalletUtxoSource
         // on this zero-fee chain — the verifier would reject a 0-conf input at spend time anyway.
         // And the coin must be PROVEN on the chain (2026-11-06): a row claiming confirmations is
         // still only a row.
-        => (await GetAllUtxosAsync(ct))
-            .Where(u => u.Verified)
-            .Where(IsMature)
-            .ToList();
+        => Spendable(await ReadAllUtxosAsync(ct));
+
+    /// <summary>The coins of a read that can be spent now: proven, and mature.</summary>
+    private List<LiteOwnedUtxo> Spendable(LiteCoinRead read) => read.Coins.Where(u => u.Verified).Where(IsMature).ToList();
 
     /// <summary>THE maturity rule, written once (<see cref="ReadPathVerification.IsMature"/>).</summary>
     private bool IsMature(LiteOwnedUtxo u) => _readPath.IsMature(u.Utxo);
@@ -775,8 +1002,16 @@ public sealed class LiteWalletService : IWalletUtxoSource
     private static string NothingProvenMessage(SpendableCoins pick) =>
         $"Could not verify your coins against the chain: {pick.UnverifiedReason} Refresh and try again.";
 
+    /// <summary>The coins did not cover the spend, and not every address could be read: the
+    /// honest reason is the read, not the balance (bug-bounty report 2026-12-23 — it used to be
+    /// "Insufficient spendable balance: 0 BLZ available").</summary>
+    internal const string CoinReadFailedMessage =
+        "Your coins could not all be read just now, so the wallet cannot tell what you have to spend. " +
+        "Nothing was sent. Check your connection and try again in a moment.";
+
     private static string ShortfallMessage(SpendableCoins pick, long requested)
     {
+        if (pick.ReadIncomplete) return CoinReadFailedMessage;
         if (pick.Spendable.Count == 0 && pick.UnverifiedSatoshis > 0) return NothingProvenMessage(pick);
         var text = $"Insufficient spendable balance: {AmountText(pick.Total)} BLZ available, {AmountText(requested)} BLZ requested.";
         return pick.UnverifiedSatoshis > 0
@@ -796,9 +1031,19 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// at most 26 post-quantum coins, fewer when legacy coins share the room.</remarks>
     private async Task<SpendableCoins> SelectProvenCoinsAsync(long? needSatoshis, Func<LiteOwnedUtxo, bool>? filter,
         int maxCoins, CancellationToken ct) =>
-        await _readPath.ProveSpendableAsync(
-            (await GetAllUtxosAsync(ct)).Where(u => filter == null || filter(u)), needSatoshis, maxCoins, ct,
+        await PickFromAsync(await ReadAllUtxosAsync(ct), needSatoshis, filter, maxCoins, ct);
+
+    /// <summary>The same pick, from a read already in hand — so that a caller which had to read the
+    /// wallet to know what to do does not read it a second time to do it.</summary>
+    private async Task<SpendableCoins> PickFromAsync(LiteCoinRead read, long? needSatoshis, Func<LiteOwnedUtxo, bool>? filter,
+        int maxCoins, CancellationToken ct)
+    {
+        var pick = await _readPath.ProveSpendableAsync(
+            read.Coins.Where(u => filter == null || filter(u)), needSatoshis, maxCoins, ct,
             new TransactionRoom());
+        // The pick says when it was made from part of the wallet, so a shortfall can name the read.
+        return read.Complete ? pick : pick with { ReadIncomplete = true };
+    }
 
     /// <summary>
     /// What "send everything" can move in one transaction right now, and what would stay for the
@@ -806,14 +1051,32 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// this is the spendable balance and nothing left. Read from the same coins as
     /// <see cref="GetSpendableAsync"/>; the send itself re-checks against the coins it signs.
     /// </summary>
-    public async Task<LiteMaxSend> GetMaxSendAsync(CancellationToken ct = default)
-        => LiteTxSize.Fit((await GetSpendableUtxosAsync(ct)).Select(u => (u.Address, u.Utxo.Amount)));
+    /// <param name="waitForAll">The user has asked for "everything" and is waiting: go back, paced,
+    /// for any address that could not be read before answering (second review of 2026-12-23).</param>
+    public async Task<LiteMaxSend> GetMaxSendAsync(CancellationToken ct = default, bool waitForAll = false)
+    {
+        var read = waitForAll ? (await ReadForUserAsync(ct)).Read : await ReadAllUtxosAsync(ct);
+        return LiteTxSize.Fit(Spendable(read).Select(u => (u.Address, u.Utxo.Amount))) with { Incomplete = !read.Complete };
+    }
 
     /// <summary>The amount asked for is in the wallet, but not in coins one transaction can carry.</summary>
     private static string TooManyCoinsMessage(SpendableCoins pick, long requested) =>
         $"Sending {AmountText(requested)} BLZ would need more coins than one transaction can carry " +
-        $"(at most {Pq.PqScript.MaxPqInputsPerStandardTx} post-quantum coins). " +
+        $"({MostCoinsText(pick.Spendable)}). " +
         $"The most you can send in one transaction right now is {AmountText(pick.Total)} BLZ: send that, then send the rest.";
+
+    /// <summary>How many coins one transaction carries, said of the kinds of coin that filled this one. It read
+    /// "at most 26 post-quantum coins" whatever the wallet held, so a wallet of legacy coins alone was told
+    /// about coins it does not have (bug-bounty round 2026-12-23).</summary>
+    private static string MostCoinsText(IReadOnlyCollection<LiteOwnedUtxo> picked)
+    {
+        var postQuantum = picked.Any(u => BlazecoinAddress.IsPostQuantum(u.Address));
+        var legacy = picked.Any(u => !BlazecoinAddress.IsPostQuantum(u.Address));
+        if (!postQuantum) return $"at most {TransactionRoom.MostLegacyInputs} legacy coins";
+        if (!legacy) return $"at most {TransactionRoom.MostPostQuantumInputs} post-quantum coins";
+        return $"at most {TransactionRoom.MostPostQuantumInputs} post-quantum coins or {TransactionRoom.MostLegacyInputs} legacy coins, " +
+               "and fewer of each when both are spent together";
+    }
 
     /// <summary>
     /// Send a specific amount: select mature coins (largest-first) to cover it, sign
@@ -893,17 +1156,24 @@ public sealed class LiteWalletService : IWalletUtxoSource
     public async Task<LiteMoveResult> MoveLegacyToPostQuantumAsync(CancellationToken ct = default)
     {
         var wallet = RequireWallet();
-        var legacy = (await GetSpendableUtxosAsync(ct))
+        // ONE read serves the whole move (it was two, back to back, each of every address), and it
+        // goes back for the addresses it missed before giving up on them.
+        var (read, slowedDown) = await ReadForUserAsync(ct);
+        var legacy = Spendable(read)
             .Where(u => !Pq.PqAddress.IsValid(u.Address))
             .OrderByDescending(u => u.Utxo.Amount)
             .ToList();
         if (!PqActivated)
             return new LiteMoveResult(false, null, 0, 0, legacy.Count, PqUnavailableReason);
+        // "Everything" needs a whole read (review of 2026-12-23): with an address unread this said
+        // "there are no legacy coins to move", or moved part and called the rest none.
+        if (!read.Complete)
+            return new LiteMoveResult(false, null, 0, 0, legacy.Count, StillUnreadMessage(read, slowedDown));
         if (legacy.Count == 0)
             return new LiteMoveResult(false, null, 0, 0, 0, "There are no legacy coins to move — everything spendable is already on a post-quantum address.");
 
         // Largest first, proven on the chain (a legacy row the gateway made up is passed over).
-        var pick = await SelectProvenCoinsAsync(needSatoshis: null,
+        var pick = await PickFromAsync(read, needSatoshis: null,
             u => !Pq.PqAddress.IsValid(u.Address), MaxInputsPerMove, ct);
         if (pick.Spendable.Count == 0)
             return new LiteMoveResult(false, null, 0, 0, legacy.Count, NothingProvenMessage(pick));
@@ -915,7 +1185,7 @@ public sealed class LiteWalletService : IWalletUtxoSource
         if (!result.Success)
             return new LiteMoveResult(false, null, 0, 0, legacy.Count, result.Error);
         MarkPendingSpent(inputs);
-        return new LiteMoveResult(true, result.TxId, batch.Count, batch.Sum(u => u.Utxo.Amount), legacy.Count - batch.Count, null, result.Unconfirmed);
+        return new LiteMoveResult(true, result.TxId, batch.Count, Satoshis.Sum(batch.Select(u => u.Utxo.Amount)), legacy.Count - batch.Count, null, result.Unconfirmed);
     }
 
     /// <summary>The activation gate for a spend: a BQ destination or a P2PQH input before
@@ -949,7 +1219,13 @@ public sealed class LiteWalletService : IWalletUtxoSource
     public async Task<LiteSendResult> SendMaxAsync(string destinationAddress, long? reviewedSatoshis = null, CancellationToken ct = default)
     {
         if (NotAnAddress(destinationAddress) is string notAnAddress) return new LiteSendResult(false, null, notAnAddress);
-        var pick = await SelectProvenCoinsAsync(needSatoshis: null, filter: null, int.MaxValue, ct);
+        // "Everything" needs a whole read (review of 2026-12-23). With an address unread this said
+        // "there are no spendable coins", or "your spendable balance changed … it is now" a figure
+        // that was only the part read, and offered that part to be confirmed as the whole. So the
+        // read goes back for what it missed, and "max" of part of the wallet is still never sent.
+        var (read, slowedDown) = await ReadForUserAsync(ct);
+        if (!read.Complete) return new LiteSendResult(false, null, StillUnreadMessage(read, slowedDown));
+        var pick = await PickFromAsync(read, needSatoshis: null, filter: null, int.MaxValue, ct);
         if (pick.Spendable.Count == 0)
             return new LiteSendResult(false, null,
                 pick.UnverifiedSatoshis > 0 ? NothingProvenMessage(pick) : "There are no spendable coins to send.");
@@ -980,9 +1256,12 @@ public sealed class LiteWalletService : IWalletUtxoSource
 
         try
         {
+            if (holding.CoinsNotRead)
+                return new LiteWifCheck(true, KeyCoinsNotReadMessage, holding.Address, 0, 0, 0) { CoinsNotRead = true };
             return new LiteWifCheck(true, null, holding.Address,
-                holding.Spendable.Sum(u => u.Amount), holding.ImmatureSatoshis, holding.All.Count,
-                holding.UnverifiedSatoshis, holding.UnconfirmedSatoshis, holding.UnverifiedReason);
+                Satoshis.Sum(holding.Spendable.Select(u => u.Amount)), holding.ImmatureSatoshis, holding.All.Count,
+                holding.UnverifiedSatoshis, holding.UnconfirmedSatoshis, holding.UnverifiedReason)
+            { BeyondOneSweepSatoshis = holding.BeyondOneSweepSatoshis };
         }
         finally { holding.Key.Dispose(); } // the check only needs the address; wipe the key now
     }
@@ -998,16 +1277,14 @@ public sealed class LiteWalletService : IWalletUtxoSource
     /// </summary>
     public async Task<LiteSendResult> SweepWifAsync(string wif, CancellationToken ct = default)
     {
-        // Post-quantum once the fork is active (the imported key's coins are ECDSA; the sweep is
-        // the moment to put them behind ML-DSA), else the current legacy receive address.
-        // Requires an unlocked wallet before any chain work.
-        var destination = await GetInternalDestinationAsync(ct);
+        RequireWallet();   // an unlocked wallet before any chain work
         var holding = await LoadWifHoldingAsync(wif, ct);
         if (holding == null)
             return new LiteSendResult(false, null, "That doesn't look like a valid Blazecoin private key (WIF).");
 
         try
         {
+            if (holding.CoinsNotRead) return new LiteSendResult(false, null, KeyCoinsNotReadMessage);
             if (holding.Spendable.Count == 0)
                 return new LiteSendResult(false, null,
                     holding.UnverifiedSatoshis > 0
@@ -1016,6 +1293,10 @@ public sealed class LiteWalletService : IWalletUtxoSource
                             ? "This key's coins are not confirmed yet — sweep them after their first confirmation (about 30 seconds)."
                             : "That key holds no spendable coins (freshly mined coins need 30 confirmations first).");
 
+            // Post-quantum once the fork is active (the imported key's coins are ECDSA; the sweep is
+            // the moment to put them behind ML-DSA), else the current legacy receive address. Chosen
+            // after the key's coins were read: their heights are evidence of the tip as well.
+            var destination = await GetInternalDestinationAsync(ct);
             var inputs = holding.Spendable.Select(u => new LiteUtxo(u.TxId, u.OutputIndex, u.Amount, holding.Address, BlockHeight: u.BlockHeight)).ToList();
             return await _pipeline.ExecuteAsync(destination, inputs, amountSatoshis: null, destination,
                 keyResolver: _ => holding.Key, ct);
@@ -1023,11 +1304,23 @@ public sealed class LiteWalletService : IWalletUtxoSource
         finally { holding.Key.Dispose(); } // wipe the imported key the moment the sweep is done
     }
 
-    /// <param name="All">The gateway's rows for the key, as served.</param>
+    /// <param name="All">The coins the gateway lists for the key, each once; not proven.</param>
     /// <param name="Spendable">Proven on the chain and mature, largest first, each carrying the
     /// value the chain commits to.</param>
+    /// <param name="BeyondOneSweepSatoshis">Confirmed coins listed that one sweep has no room for. Not examined:
+    /// they wait for the next.</param>
     private sealed record WifHolding(Key Key, string Address, IReadOnlyList<LiteChainUtxo> All, List<LiteChainUtxo> Spendable,
-        long ImmatureSatoshis, long UnverifiedSatoshis, long UnconfirmedSatoshis, string? UnverifiedReason);
+        long ImmatureSatoshis, long UnverifiedSatoshis, long UnconfirmedSatoshis, string? UnverifiedReason, long BeyondOneSweepSatoshis)
+    {
+        /// <summary>The key's coins could not be read: nothing above says what it holds.</summary>
+        public bool CoinsNotRead { get; init; }
+    }
+
+    /// <summary>The key is good and nobody could say what it holds (review of 2026-12-23): said, where the
+    /// page used to read "This key holds no spendable coins right now".</summary>
+    internal const string KeyCoinsNotReadMessage =
+        "This key's coins could not be read just now, so the wallet cannot tell what it holds. " +
+        "Nothing was swept. Check your connection and try again in a moment.";
 
     /// <summary>
     /// Shared WIF parse + chain lookup for check and sweep (one truth for both). In gateway mode
@@ -1047,30 +1340,42 @@ public sealed class LiteWalletService : IWalletUtxoSource
         catch (FormatException) { return null; }
 
         var address = key.GetAddress(ScriptPubKeyType.Legacy, BlazecoinNetwork.Instance).ToString();
-        var utxos = await _reader.GetUtxosAsync(address, ct);
+        // Read through the lookup that tells a read that failed from a key that holds nothing
+        // (review of 2026-12-23): the plain reader answers both with an empty list.
+        var listing = await LookUpUtxosAsync(address, ct);
+        if (!listing.Answered)
+            return new WifHolding(key, address, [], [], 0, 0, 0, null, 0) { CoinsNotRead = true };
+        // Nothing here is taken as proven beforehand, and a coin listed twice is still one coin.
+        var rows = ReadPathVerification.OncePerCoin(listing.Coins.Select(u => new LiteOwnedUtxo(address, u, Verified: false)));
+        // On the user's own node the key's coins say how high the chain is, as the wallet's own do
+        // (bug-bounty round 2026-12-23). A gateway's rows say nothing of it (ObserveTip).
+        ObserveTip(rows.Select(u => u.Utxo));
 
         // The key's coins are held to the SAME rule as a send's (audit 2026-11-09: this flow used
         // to prove them its own way and read whatever the spent-coin guard had last been told):
-        // proven now, a second gateway asked afresh, mature by what the proof says. Nothing here
-        // is taken as proven beforehand.
-        var listed = utxos.Select(u => new LiteOwnedUtxo(address, u, Verified: false)).OrderByDescending(u => u.Utxo.Amount).ToList();
+        // proven now, a second gateway asked afresh, mature by what the proof says.
+        var listed = rows.OrderByDescending(u => u.Utxo.Amount).ToList();
         var examined = listed;
         long beyondOneSweep = 0;
         if (_verifier != null)
         {
-            // One sweep cannot carry more inputs than this anyway: the rest wait for the next pass.
+            // Each coin has to be proven with the user waiting, so no more than this many are examined in
+            // one pass (fewer than a transaction has room for): the rest wait for the next.
             var confirmed = listed.Where(u => TrustedConfirmations(u.Utxo) > 0).ToList();
             var left = confirmed.Skip(MaxInputsPerMove).ToHashSet();
-            beyondOneSweep = left.Sum(u => u.Utxo.Amount);
+            beyondOneSweep = Satoshis.Sum(left.Select(u => u.Utxo.Amount));
             examined = listed.Where(u => !left.Contains(u)).ToList();
         }
 
-        var proved = await _readPath.ProveSpendableAsync(examined, needSatoshis: null, int.MaxValue, ct);
-        var reason = proved.UnverifiedReason ?? (beyondOneSweep > 0
-            ? "This key holds more coins than one sweep can carry — sweep these, then check the key again."
-            : null);
-        return new WifHolding(key, address, utxos, proved.Spendable.Select(u => u.Utxo).ToList(),
-            proved.ImmatureSatoshis, proved.UnverifiedSatoshis + beyondOneSweep, proved.UnconfirmedSatoshis, reason);
+        // And only what ONE standard transaction can carry, whoever lists the coins (bug-bounty report
+        // 2026-12-23). The count above was the only limit, and it applies only where coins are proven: with
+        // the user's own node a key with 700 coins was offered whole, and its sweep then failed every time as
+        // above 100,000 bytes. The room is the one every other spend is picked to, sized for THIS key's inputs.
+        var proved = await _readPath.ProveSpendableAsync(examined, needSatoshis: null, int.MaxValue, ct,
+            TransactionRoom.ForLegacyKey(key.PubKey.IsCompressed));
+        beyondOneSweep += proved.NoRoomSatoshis;
+        return new WifHolding(key, address, rows.Select(u => u.Utxo).ToList(), proved.Spendable.Select(u => u.Utxo).ToList(),
+            proved.ImmatureSatoshis, proved.UnverifiedSatoshis, proved.UnconfirmedSatoshis, proved.UnverifiedReason, beyondOneSweep);
     }
 
     /// <summary>Maps every owned address — revealed receive slots AND used internal-chain

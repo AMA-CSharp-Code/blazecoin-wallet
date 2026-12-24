@@ -16,6 +16,9 @@ public abstract class DaemonAwareComponent : ComponentBase
     // backs it, so this resolves the same instance the pages use for their own RPC.
     [Inject] protected INodeRpc DaemonConn { get; set; } = default!;
 
+    // Has the node's port looked at afresh when the app has stopped sending to it.
+    [Inject] protected BlazecoinWallet.Maui.Services.Ownership.IDaemonRecovery DaemonRecovery { get; set; } = default!;
+
     /// <summary>Human-readable offline message, or null when the daemon is
     /// reachable. Bound by the page's DaemonError markup.</summary>
     protected string? _connError;
@@ -26,7 +29,37 @@ public abstract class DaemonAwareComponent : ComponentBase
     protected async Task<bool> CheckDaemonAsync()
     {
         _connError = await DaemonConn.CheckConnectionAsync();
+        _nodeDidNotAnswer = _connError != null;
         return _connError == null;
+    }
+
+    // True while the message on screen is the node's own failure to answer, and not one a page
+    // put there after the node had answered (a list that failed to load is not cured by asking
+    // the node whether it is there).
+    private bool _nodeDidNotAnswer;
+
+    /// <summary>Wired to the DaemonError panel's <c>OnAskAgain</c>: the panel calls it every few
+    /// seconds while it is on screen. Asks the node once more and, if it answers now, reloads
+    /// the page as a successful Retry does (second Mac run of 2026-12-23: after Retry had started
+    /// the node the panel said "starting ... Click Retry in a moment" and stayed so, with the
+    /// node long up, until it was clicked again).
+    /// <para>It only ever asks. Nothing is re-established and nothing is started: when the app
+    /// has stopped sending to the port (the node died, or something else holds the port) it
+    /// does nothing at all, and the panel waits for the user's Retry.</para></summary>
+    protected async Task AskAgainAsync()
+    {
+        if (_retryingConn || !_nodeDidNotAnswer || !DaemonRecovery.NodeExpected) return;
+        _retryingConn = true;
+        try
+        {
+            if (await CheckDaemonAsync())
+                await OnDaemonReconnectedAsync();
+        }
+        finally
+        {
+            _retryingConn = false;
+        }
+        StateHasChanged();
     }
 
     /// <summary>Page-specific data reload run after a successful Retry (e.g. reload
@@ -35,10 +68,26 @@ public abstract class DaemonAwareComponent : ComponentBase
 
     /// <summary>Wired to the DaemonError "Retry" button. Re-probes and, if back
     /// online, runs the page's <see cref="OnDaemonReconnectedAsync"/>.</summary>
+    /// <remarks>First has the node's port looked at afresh if the app had stopped sending to it
+    /// (review of 2026-12-23): after the wallet's node died, a page's Retry only asked again and
+    /// was refused again, for ever; nothing short of restarting the wallet started the node.</remarks>
     protected async Task RetryConnAsync()
     {
-        if (await CheckDaemonAsync())
-            await OnDaemonReconnectedAsync();
+        // One at a time, whatever button it is wired to (second review of 2026-12-23).
+        if (_retryingConn) return;
+        _retryingConn = true;
+        try
+        {
+            await DaemonRecovery.RecoverAsync();
+            if (await CheckDaemonAsync())
+                await OnDaemonReconnectedAsync();
+        }
+        finally
+        {
+            _retryingConn = false;
+        }
         StateHasChanged();
     }
+
+    private bool _retryingConn;
 }

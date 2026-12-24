@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using BlazecoinWallet.Lite.Data;
 
 namespace BlazecoinWallet.Lite;
 
@@ -37,6 +38,17 @@ internal sealed record RememberedCoin(string TxId, int Vout, string Address, lon
 /// key from the wallet's seed (<see cref="SealedValue"/>, purpose <see cref="RememberedCoinsSeal.Purpose"/>).
 /// The store is ordinary app storage: a set this wallet did not seal is ignored, never an error
 /// (bug-bounty report 2026-11-09), and losing it only costs re-verification.
+/// <para>A proof is a statement about a BLOCK, and blocks can be replaced (review of 2026-12-23: a
+/// coin proven in a block that a reorganisation then orphaned stayed remembered, here and on disk,
+/// and a gateway that went on listing it had it counted). Where the wallet verifies a header chain
+/// (<see cref="RestOn"/>) the stored set therefore begins with the block it rests on,
+/// <c>@height:hash</c> — the chain's highest trusted anchor when the set was written — and holds
+/// only coins at or below it. It is adopted only while the chain still has that block there:
+/// every coin in it lies in an ancestor of the anchor, so the one comparison vouches for all of
+/// them. That is checked when the set is USED, not kept true by writing things in some order, so
+/// no crash, lock or lost write can leave a remembered proof standing on a block the chain no
+/// longer has. What it costs is that coins above the newest anchor — the last few hours, the part
+/// a reorganisation can reach — are proven again after a restart.</para>
 /// </summary>
 internal sealed class VerifiedCoinLedger
 {
@@ -47,8 +59,41 @@ internal sealed class VerifiedCoinLedger
     private readonly ConcurrentDictionary<string, CoinFacts> _facts = new(StringComparer.OrdinalIgnoreCase);
     private bool _loaded;
     private string? _saved;
+    private HeaderChainSync? _chain;   // null: no header chain is verified, so there is no block to rest on
 
     public VerifiedCoinLedger(IWalletStateStore store) => _store = store;
+
+    /// <summary>Binds what is remembered across restarts to the header chain the proofs were made
+    /// against (see the class summary). A chain with no header feed verifies nothing and binds nothing.</summary>
+    public void RestOn(HeaderChainSync? chain) => _chain = chain is { Available: true } ? chain : null;
+
+    /// <summary>The first entry of a stored set that rests on a block.</summary>
+    private static string Anchored(long height, string hash) => $"@{height}:{hash}";
+
+    private static (long Height, string Hash)? AnchorOf(string text)
+    {
+        if (!text.StartsWith('@')) return null;
+        var end = text.IndexOf(';');
+        var parts = (end < 0 ? text[1..] : text[1..end]).Split(':');
+        return parts.Length == 2 && long.TryParse(parts[0], out var height) && height > 0 && parts[1].Length == 64
+            ? (height, parts[1])
+            : null;
+    }
+
+    /// <summary>True when a coin at this identity is known here (its facts were noted and not forgotten).</summary>
+    public bool Knows(string coinIdentity) => _facts.ContainsKey(coinIdentity);
+
+    /// <summary>
+    /// Forgets every coin whose proof rests on a block above <paramref name="height"/>, and every
+    /// coin whose block is not known: the blocks above that height were replaced, and only what
+    /// lies at or below it is certainly still on the chain. In memory only — the stored set needs
+    /// no rewriting, since it is not adopted once its anchor is gone and never holds a coin above it.
+    /// </summary>
+    public void ForgetAbove(long height)
+    {
+        foreach (var (identity, facts) in _facts)
+            if (facts.Height <= 0 || facts.Height > height) _facts.TryRemove(identity, out _);
+    }
 
     // The owning address is part of a coin's identity here: the proof is "this output pays THIS address".
     private static string Key(string txId, int vout, string address) => $"{txId}:{vout}:{address}";
@@ -64,6 +109,11 @@ internal sealed class VerifiedCoinLedger
     /// wallet sealed itself. Empty when it was already read, the wallet is locked (nothing to
     /// open a seal with), or the seal does not open: those coins are proven again and written
     /// back sealed. The caller adopts what comes back; their facts are already noted.
+    /// <para>Where a header chain is verified, the set must also still rest on that chain
+    /// (<see cref="StillStanding"/>): one written before sets carried their anchor, one whose anchor
+    /// the chain no longer has, and any coin above the anchor are not adopted. While the chain
+    /// cannot say yet — it has not adopted its own stored state — nothing is adopted and the store
+    /// is read again at the next call.</para>
     /// </summary>
     public async Task<IReadOnlyList<RememberedCoin>> LoadAsync(LiteHdWallet? wallet)
     {
@@ -74,9 +124,11 @@ internal sealed class VerifiedCoinLedger
             var stored = await _store.GetVerifiedCoinsAsync();
             if (!SealedValue.TryOpen(wallet.DeriveStateKey(RememberedCoinsSeal.Purpose), stored, out var text))
                 return [];
+            var standing = StillStanding(text);
+            if (standing == null) { _loaded = false; return []; }
             _saved = text;
             var coins = text.Split(';', StringSplitOptions.RemoveEmptyEntries)
-                .Select(RememberedCoin.TryParse).OfType<RememberedCoin>().ToList();
+                .Select(RememberedCoin.TryParse).OfType<RememberedCoin>().Where(standing).ToList();
             foreach (var coin in coins)
                 Note(coin.TxId, coin.Vout, coin.Address, new CoinFacts(coin.IsCoinbase, coin.Height));
             return coins;
@@ -84,14 +136,37 @@ internal sealed class VerifiedCoinLedger
         catch { return []; /* losing the remembered set only costs a re-verification */ }
     }
 
+    /// <summary>
+    /// Which coins of a stored set may be adopted: all of them where no header chain is verified
+    /// (nothing there places a block at all); otherwise those at or below the set's anchor, and
+    /// only if the chain still has the anchor's block at its height. Null = the chain cannot say yet.
+    /// </summary>
+    private Func<RememberedCoin, bool>? StillStanding(string text)
+    {
+        if (_chain == null) return _ => true;
+        if (AnchorOf(text) is not { } anchor) return _ => false;   // written before sets carried one: proven again
+        return _chain.StillHolds(anchor.Height, anchor.Hash) switch
+        {
+            null => null,
+            false => _ => false,
+            true => coin => coin.Height > 0 && coin.Height <= anchor.Height,
+        };
+    }
+
     /// <summary>Remembers the proven coins the gateway still lists (those whose facts are known).
     /// An empty view is not saved — a failed read returns no coins, and must not forget the
-    /// proofs — and nothing is written while the wallet is locked or when nothing changed.</summary>
+    /// proofs — and nothing is written while the wallet is locked or when nothing changed.
+    /// Where a header chain is verified, only coins at or below its newest trusted anchor are
+    /// written, behind that anchor (see the class summary).</summary>
     public async Task SaveAsync(LiteHdWallet? wallet, IEnumerable<(string TxId, int Vout, string Address, long Satoshis)> proven)
     {
+        // The anchor is read BEFORE the facts: if a reorganisation lands between the two, the set is
+        // written behind the older block, and a set is never bound to a block newer than its proofs.
+        var anchor = _chain?.ProofAnchor();
         var coins = new List<RememberedCoin>();
         foreach (var (txId, vout, address, satoshis) in proven)
-            if (TryGetFacts(txId, vout, address, out var facts))
+            if (TryGetFacts(txId, vout, address, out var facts) &&
+                (anchor is not { } a || (facts.Height > 0 && facts.Height <= a.Height)))
                 coins.Add(new RememberedCoin(txId, vout, address, satoshis, facts.IsCoinbase, facts.Height));
         if (coins.Count == 0) return;
 
@@ -99,7 +174,8 @@ internal sealed class VerifiedCoinLedger
             .OrderByDescending(c => c.Satoshis)
             .Take(MaxPersisted)
             .OrderBy(c => c.TxId, StringComparer.Ordinal).ThenBy(c => c.Vout)
-            .Select(c => c.Serialize()));
+            .Select(c => c.Serialize())
+            .Prepend(anchor is { } at ? Anchored(at.Height, at.Hash) : null).OfType<string>());
         if (text == _saved || wallet == null) return;
         _saved = text;
         try { await _store.SetVerifiedCoinsAsync(SealedValue.Seal(wallet.DeriveStateKey(RememberedCoinsSeal.Purpose), text)); }

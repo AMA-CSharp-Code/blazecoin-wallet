@@ -1,6 +1,7 @@
 namespace BlazecoinWallet.Lite;
 
-/// <summary>What has to be entered again before a recovery phrase is shown in an open session.</summary>
+/// <summary>What has to be entered again in an open session before a recovery phrase is shown or
+/// the PIN is changed (<see cref="ISecondLook"/>).</summary>
 public enum RevealChallenge
 {
     /// <summary>Nothing to ask: this wallet has neither a password nor a PIN.</summary>
@@ -24,10 +25,6 @@ public interface ISecretRevealGate
 {
     /// <summary>What this wallet can ask for right now.</summary>
     Task<RevealChallenge> ChallengeAsync();
-
-    /// <summary>True when <paramref name="answer"/> is right for the current challenge.
-    /// Always true when there is nothing to ask.</summary>
-    Task<bool> ConfirmAsync(string? answer);
 
     /// <summary>
     /// The phrase itself — and the ONLY way a page gets it (audit 2026-11-09: the page used to
@@ -56,55 +53,16 @@ public interface IWalletPassword
     Task<bool> CheckAsync(string password);
 }
 
-/// <summary>
-/// The one rule every head shares: the wallet password where there is one, otherwise the
-/// app-lock PIN where one is set, otherwise nothing.
-/// </summary>
-/// <param name="phrase">Where the phrase comes from once the challenge is passed (the wallet service).</param>
-/// <param name="attempts">The guessing limit shared with the PIN gate; a fresh one when none is given.</param>
-/// <param name="locker">What locks the wallet when the limit trips; null (or one that cannot lock) → the wait alone.</param>
-public sealed class SecretRevealGate(IPinLock pin, IWalletPassword? password = null, Func<Task<string>>? phrase = null,
-    AttemptLimiter? attempts = null, IWalletLocker? locker = null) : ISecretRevealGate
+/// <summary>The phrase, behind the second look (<see cref="SecondLook"/>).</summary>
+/// <param name="look">What is asked first.</param>
+/// <param name="phrase">Where the phrase comes from once the look is passed (the wallet service).</param>
+public sealed class SecretRevealGate(ISecondLook look, Func<Task<string>> phrase) : ISecretRevealGate
 {
-    private readonly AttemptLimiter _attempts = attempts ?? new AttemptLimiter();
-
-    public async Task<RevealChallenge> ChallengeAsync()
-    {
-        if (password != null && await password.IsSetAsync()) return RevealChallenge.Password;
-        return pin.IsSet ? RevealChallenge.Pin : RevealChallenge.None;
-    }
+    public Task<RevealChallenge> ChallengeAsync() => look.ChallengeAsync();
 
     public async Task<RevealOutcome> RevealAsync(string? answer)
     {
-        if (phrase == null) throw new InvalidOperationException("This gate has no phrase to reveal.");
-        if (_attempts.Wait is { } wait) return new(null, AttemptLimiter.WaitMessage(wait));
-
-        var challenge = await ChallengeAsync();
-        if (challenge != RevealChallenge.None && !await ConfirmAsync(answer))
-        {
-            if (_attempts.Miss())
-            {
-                // Guessing: lock the wallet, as leaving it idle would, where this head can.
-                var locked = locker is { CanLock: true };
-                if (locked) await locker!.LockAsync();
-                return new(null, _attempts.TripMessage, locked);
-            }
-            return new(null, challenge == RevealChallenge.Password ? "That password is not right." : "That PIN is not right.");
-        }
-        _attempts.Reset();
-        return new(await phrase(), null);
-    }
-
-    public async Task<bool> ConfirmAsync(string? answer)
-    {
-        switch (await ChallengeAsync())
-        {
-            case RevealChallenge.Password:
-                return !string.IsNullOrEmpty(answer) && await password!.CheckAsync(answer);
-            case RevealChallenge.Pin:
-                return !string.IsNullOrEmpty(answer) && pin.Verify(answer);
-            default:
-                return true;
-        }
+        var asked = await look.PassAsync(answer);
+        return asked.Passed ? new(await phrase(), null) : new(null, asked.Error, asked.WalletLocked);
     }
 }

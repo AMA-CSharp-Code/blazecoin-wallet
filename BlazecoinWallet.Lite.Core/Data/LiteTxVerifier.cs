@@ -63,6 +63,9 @@ public sealed class LiteTxVerifier
         _headerChain = headerChain;
     }
 
+    /// <summary>The header chain proofs are placed on, for whoever keeps results that rest on its blocks; null when there is none.</summary>
+    internal HeaderChainSync? HeaderChain => _headerChain;
+
     /// <summary>
     /// Verifies the claimed value of one output. On success returns the REAL value to build
     /// with. <paramref name="requireInclusionProof"/> also demands a valid merkle+PoW proof

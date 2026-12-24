@@ -1,13 +1,14 @@
 @page "/receive"
 @using QRCoder
 @using BlazecoinWallet.Core.Services
-@using BlazecoinWallet.Core.Services.AddressBook
 @using BlazecoinWallet.Core.Services.Mining
 @using BlazecoinWallet.Core.Services.Receive
 @inherits BlazecoinWallet.Maui.Components.DaemonAwareComponent
-@inject IBlazecoindRpcService RpcService
+@implements IDisposable
 @inject IReceiveAddressService ReceiveAddresses
-@inject IAddressBookStore AddrBook
+@inject IReceiveAddressBook Book
+@inject IUnclaimedReceiveAddresses Unclaimed
+@inject IWalletContext Wallets
 @inject IJSRuntime JS
 
 <PageTitle>Receive - Blazecoin Wallet V2.0</PageTitle>
@@ -36,7 +37,7 @@
 
     @if (_connError != null)
     {
-        <DaemonError Message="@_connError" OnRetry="RetryConnAsync" />
+        <DaemonError Message="@_connError" OnRetry="RetryConnAsync" OnAskAgain="AskAgainAsync" />
     }
     else
     {
@@ -51,6 +52,18 @@
                 Generate addresses to receive Blazecoin and give each a label so you can tell them apart.
                 Labels are saved to the wallet (double-click a label to edit it).
             </p>
+
+            @* Whose addresses these are. The list used to belong to no wallet and the page named none
+               (bug-bounty report 2026-12-23): after a change of wallet it went on offering the previous
+               wallet's addresses. Every row below has been confirmed by THIS wallet as its own. *@
+            @if (_wallet is null)
+            {
+                <p class="receive-wallet receive-no-wallet">No wallet is active, so no receive addresses are shown. Load a wallet on the Dashboard.</p>
+            }
+            else
+            {
+                <p class="receive-wallet">Receive addresses of the wallet <strong>@_wallet</strong></p>
+            }
 
             <div class="kind-row" role="radiogroup" aria-label="Address type">
                 <button class="btn @(_kind == BlazecoinAddressKind.PostQuantum ? "btn-primary" : "btn-secondary")"
@@ -74,10 +87,10 @@
             <div class="gen-row">
                 <input class="label-input" placeholder="Label (optional)" @bind="_newLabel"
                        @onkeydown="OnGenKey" disabled="@_busy" />
-                <button class="btn btn-primary" @onclick="GenerateAsync" disabled="@_busy">
+                <button class="btn btn-primary" @onclick="GenerateAsync" disabled="@(_busy || !CanUseWallet)">
                     @(_busy ? "Generating…" : _kind == BlazecoinAddressKind.PostQuantum ? "Generate post-quantum address" : "Generate legacy address")
                 </button>
-                <button class="btn btn-secondary" @onclick="() => SyncFromWalletAsync()" disabled="@(_busy || _syncing)"
+                <button class="btn btn-secondary" @onclick="() => SyncFromWalletAsync()" disabled="@(_busy || _syncing || !CanUseWallet)"
                         title="Add every labelled receive address the wallet already owns but this list doesn't show (created by RPC, a rebuild, or another machine)">
                     @(_syncing ? "Syncing…" : "Sync from wallet")
                 </button>
@@ -96,7 +109,62 @@
                 </div>
             }
 
-            @if (_addresses.Count == 0)
+            @if (_unconfirmed > 0)
+            {
+                <div class="alert alert-warning receive-unconfirmed">
+                    @Count(_unconfirmed) of this wallet could not be checked with the node just now, so
+                    @(_unconfirmed == 1 ? "it is" : "they are") not shown. Press "Sync from wallet" to try again.
+                </div>
+            }
+
+            @if (_unclaimed > 0)
+            {
+                @* Rows no wallet owns. Never offered as receive addresses; kept until a wallet that owns
+                   them is active or the user clears them. Shown shortened: they are not for giving out. *@
+                <div class="alert alert-warning receive-unclaimed">
+                    <p>
+                        @Count(_unclaimed) @(_unclaimed == 1 ? "is" : "are") not shown, because the active wallet does not
+                        confirm @(_unclaimed == 1 ? "it" : "them") as its own. @(_unclaimed == 1 ? "It was" : "They were") saved before this list was kept per wallet,
+                        or belong@(_unclaimed == 1 ? "s" : "") to a wallet that is no longer on this node. Each is listed again, with its label,
+                        when a wallet that owns it is active.
+                    </p>
+                    <button class="btn btn-sm unclaimed-show" @onclick="ToggleUnclaimedAsync">@(_unclaimedRows is null ? "Show them" : "Hide them")</button>
+                    @if (!_confirmingClear)
+                    {
+                        <button class="btn btn-sm unclaimed-clear" @onclick="() => _confirmingClear = true">Delete them…</button>
+                    }
+                    else
+                    {
+                        <span class="unclaimed-confirm">
+                            Delete @Count(_unclaimed) and @(_unclaimed == 1 ? "its label" : "their labels") from this list? Nothing in any wallet changes.
+                            <button class="btn btn-sm unclaimed-clear-yes" @onclick="ClearUnclaimedAsync">Delete</button>
+                            <button class="btn btn-sm unclaimed-clear-no" @onclick="() => _confirmingClear = false">Keep</button>
+                        </span>
+                    }
+                    @if (_unclaimedRows is not null)
+                    {
+                        <table class="unclaimed-table">
+                            <thead><tr><th>Label</th><th>Address (shortened — not for giving out)</th></tr></thead>
+                            <tbody>
+                                @foreach (var u in _unclaimedRows)
+                                {
+                                    <tr><td>@(u.Label.Length == 0 ? "(no label)" : u.Label)</td><td class="mono">@Shorten(u.Address)</td></tr>
+                                }
+                            </tbody>
+                        </table>
+                    }
+                </div>
+            }
+
+            @if (_loading)
+            {
+                <p class="receive-checking">Checking the saved addresses with the wallet…</p>
+            }
+            else if (_wallet is null)
+            {
+                @* said above *@
+            }
+            else if (_addresses.Count == 0)
             {
                 <p>No addresses yet — generate one above.</p>
             }
@@ -136,7 +204,17 @@
 </div>
 
 @code {
-    private List<AddressBookEntry> _addresses = new();
+    // The wallet whose saved addresses are on screen (null = none). Everything below — every row, the
+    // QR code, Copy, a label edit, a new address — is this wallet's or is refused.
+    private string? _wallet;
+    // Only rows the wallet confirmed as its own the last time the list was opened (IReceiveAddressBook).
+    private List<SavedReceiveAddress> _addresses = new();
+    private int _unconfirmed;
+    private int _unclaimed;
+    private List<SavedReceiveAddress>? _unclaimedRows;      // non-null while "Show them" is open
+    private bool _confirmingClear;
+    private bool _loading = true;
+    private int _shows;                                    // counts ShowWalletAsync runs: a slower, older run must not paint over a newer one
     private string _newLabel = "";
     private string? _error;
     private bool _busy;
@@ -150,23 +228,28 @@
     private BlazecoinAddressKind _kind = BlazecoinAddressKind.PostQuantum;
     private bool _cannotMintPq;
 
+    private const string WalletChanged = "The active wallet has changed, so nothing was done. This page now shows the wallet that is active.";
+
+    /// <summary>True while the wallet on screen is still the active one. Asked at every click: the
+    /// active wallet can change (a read elsewhere in the window can move the app to another wallet)
+    /// a moment before this page hears of it.</summary>
+    private bool ShowsActiveWallet => _wallet is not null && string.Equals(_wallet, Wallets.Active, StringComparison.Ordinal);
+
+    private bool CanUseWallet => _wallet is not null && !_loading;
+
+    protected override void OnInitialized() => Wallets.Changed += OnActiveWalletChanged;
+
+    public void Dispose() => Wallets.Changed -= OnActiveWalletChanged;
+
+    // Raised from whichever thread changed the wallet.
+    private void OnActiveWalletChanged() => _ = InvokeAsync(() => ShowWalletAsync());
+
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender)
         {
-            _connError = await RpcService.CheckConnectionAsync();
-            if (_connError == null)
-            {
-                _kind = await ReceiveAddresses.DefaultKindAsync();
-                _cannotMintPq = _kind == BlazecoinAddressKind.Legacy;
-            }
-
-            _addresses = await AddrBook.GetReceiveAddressesAsync();
-            StateHasChanged();
-            // First sight of an empty list on a wallet that already has labelled addresses (a
-            // rebuilt or script-managed wallet): pull them in rather than showing "no addresses yet".
-            if (_addresses.Count == 0 && _connError == null)
-                await SyncFromWalletAsync(quiet: true);
+            await CheckDaemonAsync();
+            await ShowWalletAsync();
 
             try
             {
@@ -179,32 +262,114 @@
         }
     }
 
-    // No daemon load runs in the lifecycle — the address list comes from
-    // localStorage — so a reconnect needs no extra reload (base default).
+    protected override Task OnDaemonReconnectedAsync() => ShowWalletAsync();
 
-    private Task SaveAsync() => AddrBook.SaveReceiveAddressesAsync(_addresses);
-
-    /// <summary>Merge the wallet's own labelled receive addresses into this list — the wallet is
-    /// the source of truth for what it owns; this list only ever knew what was generated HERE.</summary>
-    private async Task SyncFromWalletAsync(bool quiet = false)
+    /// <summary>
+    /// Puts the ACTIVE wallet's saved addresses on screen, and nothing of any other wallet. The
+    /// screen is emptied first, before the wallet is asked anything: while the check runs, and if it
+    /// fails, the page shows no address at all rather than the previous wallet's.
+    /// </summary>
+    private async Task ShowWalletAsync(string? refusal = null)
     {
+        var show = ++_shows;
+        var wallet = Wallets.Active;
+        ClearShown();
+        _wallet = wallet;
+        _error = refusal;
+        _loading = wallet is not null;
+        StateHasChanged();
+        if (wallet is null) return;
+
+        try
+        {
+            if (_connError == null)
+            {
+                _kind = await ReceiveAddresses.DefaultKindAsync();
+                _cannotMintPq = _kind == BlazecoinAddressKind.Legacy;
+            }
+
+            var list = await Book.OpenAsync(wallet);
+            // First sight of an empty list on a wallet that already has labelled addresses (a
+            // rebuilt or script-managed wallet): pull them in rather than showing "no addresses yet".
+            if (list.Addresses.Count == 0 && list.Unconfirmed == 0 && _connError == null)
+            {
+                try { list = await Book.SyncFromWalletAsync(wallet); }
+                catch (Exception) { /* quiet: the Sync button says why when it is pressed */ }
+            }
+            if (show != _shows) return;
+            Apply(list);
+            if (list.Claimed > 0)
+                _syncNote = $"{Count(list.Claimed)} from before this list was kept per wallet {(list.Claimed == 1 ? "was" : "were")} confirmed by this wallet and {(list.Claimed == 1 ? "is" : "are")} listed here.";
+        }
+        catch (Exception ex)
+        {
+            if (show == _shows) _error = $"Couldn't check the saved addresses with the wallet: {ex.Message}";
+        }
+        finally
+        {
+            if (show == _shows)
+            {
+                _loading = false;
+                StateHasChanged();
+            }
+        }
+    }
+
+    private void ClearShown()
+    {
+        _addresses = new();
+        _unconfirmed = 0;
+        _unclaimed = 0;
+        _unclaimedRows = null;
+        _confirmingClear = false;
+        _selectedAddr = null;
+        _qr = null;
+        _latest = null;
+        _copied = false;
+        _syncNote = null;
+    }
+
+    private void Apply(ReceiveAddressList list)
+    {
+        _addresses = list.Addresses.ToList();
+        _unconfirmed = list.Unconfirmed;
+        _unclaimed = list.Unclaimed;
+        if (_selectedAddr is not null && !Shows(_selectedAddr)) { _selectedAddr = null; _qr = null; }
+        if (_unclaimed == 0) { _unclaimedRows = null; _confirmingClear = false; }
+    }
+
+    private bool Shows(string address) => _addresses.Any(a => a.Address == address);
+
+    /// <summary>The wallet an action is for, or null after saying why not: the wallet on screen is
+    /// no longer the active one, so the page moves to the active one and does nothing else.</summary>
+    private async Task<string?> WalletForActionAsync()
+    {
+        if (ShowsActiveWallet) return _wallet;
+        await ShowWalletAsync(refusal: WalletChanged);
+        return null;
+    }
+
+    /// <summary>Add the wallet's own labelled receive addresses to its list — the wallet is the
+    /// source of truth for what it owns; the list only ever knew what was generated HERE.</summary>
+    private async Task SyncFromWalletAsync()
+    {
+        if (await WalletForActionAsync() is not { } wallet) return;
         _error = null;
         _syncNote = null;
         _syncing = true;
         StateHasChanged();
         try
         {
-            var fromWallet = await RpcService.ListLabelledAddressesAsync();
-            var added = await AddrBook.MergeReceiveAddressesAsync(fromWallet);
-            _addresses = await AddrBook.GetReceiveAddressesAsync();
-            if (!quiet || added > 0)
-                _syncNote = added == 0
-                    ? "Already in sync — the wallet has no labelled receive address this list doesn't show."
-                    : $"Added {added} address{(added == 1 ? "" : "es")} the wallet already owned.";
+            var list = await Book.SyncFromWalletAsync(wallet);
+            if (!ShowsActiveWallet || _wallet != wallet) return;
+            Apply(list);
+            _syncNote = list.Added == 0
+                ? "Already in sync — the wallet has no labelled receive address this list doesn't show."
+                : $"Added {list.Added} address{(list.Added == 1 ? "" : "es")} the wallet already owned.";
         }
         catch (Exception ex)
         {
-            if (!quiet) _error = $"Sync from wallet failed: {ex.Message}";
+            _error = $"Sync from wallet failed: {ex.Message}";
         }
         finally
         {
@@ -215,6 +380,7 @@
 
     private async Task GenerateAsync()
     {
+        if (await WalletForActionAsync() is not { } wallet) return;
         _error = null;
         _copied = false;
         _busy = true;
@@ -224,17 +390,23 @@
             var label = _newLabel.Trim();
             // Exactly the kind chosen — never the other one behind the user's back.
             var r = await ReceiveAddresses.NewAsync(label, _kind);
-            if (r.Succeeded)
-            {
-                _addresses.Insert(0, new AddressBookEntry { Address = r.Address!, Label = label });
-                _latest = r.Address;
-                _newLabel = "";
-                await SaveAsync();
-            }
-            else
+            if (!r.Succeeded)
             {
                 _error = r.Problem;
                 if (r.WalletCannotMintPostQuantum) _cannotMintPq = true;
+            }
+            // Filed under the wallet that was on screen when Generate was pressed — and only if that
+            // wallet says the address is its own. The node was asked through "the active wallet".
+            else if (!await Book.AddAsync(wallet, r.Address!, label))
+            {
+                _error = $"The node made a new address, but the wallet \"{wallet}\" did not confirm it as its own, so it is not listed here. " +
+                         "Check which wallet is active, then press \"Sync from wallet\".";
+            }
+            else if (ShowsActiveWallet && _wallet == wallet)
+            {
+                _addresses.Insert(0, new SavedReceiveAddress { Address = r.Address!, Label = label, Wallet = wallet });
+                _latest = r.Address;
+                _newLabel = "";
             }
         }
         catch (Exception ex)
@@ -249,13 +421,14 @@
 
     private void ChooseKind(BlazecoinAddressKind kind) { _kind = kind; _error = null; }
 
-    private async Task UpdateLabelAsync(AddressBookEntry e, string label)
+    private async Task UpdateLabelAsync(SavedReceiveAddress e, string label)
     {
-        e.Label = label.Trim();
+        if (await WalletForActionAsync() is not { } wallet) return;
         try
         {
-            await RpcService.SetLabelAsync(e.Address, e.Label); // keep the wallet's label in sync
-            await SaveAsync();
+            // To the wallet on screen, by name, and to its saved row — the wallet first.
+            await Book.SetLabelAsync(wallet, e.Address, label);
+            e.Label = label.Trim();
         }
         catch (Exception ex)
         {
@@ -265,6 +438,9 @@
 
     private async Task Copy(string addr)
     {
+        // Only an address of the list on screen, and only while that list's wallet is the active one.
+        if (await WalletForActionAsync() is null) return;
+        if (!Shows(addr)) return;
         await Clipboard.SetTextAsync(addr);
         _copied = true;
         StateHasChanged();
@@ -275,22 +451,41 @@
 
     private async Task OnGenKey(KeyboardEventArgs e)
     {
-        if (e.Key == "Enter") await GenerateAsync();
+        if (e.Key == "Enter" && CanUseWallet) await GenerateAsync();
     }
 
-    private void ToggleQr(string addr)
+    private async Task ToggleQr(string addr)
     {
         if (_selectedAddr == addr)
         {
             _selectedAddr = null;   // clicking again hides it
             _qr = null;
+            return;
         }
-        else
-        {
-            _selectedAddr = addr;
-            _qr = MakeQr(addr);
-        }
+        if (await WalletForActionAsync() is null) return;
+        if (!Shows(addr)) return;
+        _selectedAddr = addr;
+        _qr = MakeQr(addr);
     }
+
+    private async Task ToggleUnclaimedAsync()
+    {
+        _unclaimedRows = _unclaimedRows is null ? (await Unclaimed.ListAsync()).ToList() : null;
+    }
+
+    private async Task ClearUnclaimedAsync()
+    {
+        await Unclaimed.ClearAsync();
+        _unclaimed = (await Unclaimed.ListAsync()).Count;
+        _unclaimedRows = null;
+        _confirmingClear = false;
+    }
+
+    private static string Count(int n) => n == 1 ? "1 saved address" : $"{n} saved addresses";
+
+    // Enough to recognise a row by, not enough to pay to.
+    private static string Shorten(string address) =>
+        address.Length <= 16 ? address[..Math.Min(address.Length, 8)] + "…" : address[..8] + "…" + address[^6..];
 
     // Pure-managed QR PNG (no System.Drawing/SkiaSharp) → base64 for an <img>.
     private static string MakeQr(string text)

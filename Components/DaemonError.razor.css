@@ -30,6 +30,15 @@
     word-break: break-word;
 }
 
+.daemon-error-detail {
+    color: #c9d1d9;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    margin: 0 auto 1.25rem;
+    max-width: 520px;
+    word-break: break-word;
+}
+
 .daemon-error-retry {
     min-width: 8rem;
 }

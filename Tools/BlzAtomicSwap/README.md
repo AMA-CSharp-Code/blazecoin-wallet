@@ -230,6 +230,16 @@ or `https`. Plain `http` to another machine is refused unless that chain sets
 
 Exit codes: 0 done, 1 could not do it (one line on the error stream says why), 2 not a command.
 
+## Reading the secret from a claim
+
+The side that funded second learns the secret from the other side's claim. It is read as **any 32-byte push in the
+spending input whose SHA-256 is the contract's hash**, wherever it stands, and not by the shape this tool gives its
+own claims. In P2SH a block accepts a claim with other pushes in front (a clean stack is a relay rule there, not a
+block rule), and whoever claims first chooses the shape; with the reader this tool had until 2026-12-17 (exactly
+five pushes, the secret third) such a claim, mined with a miner's help, left the other side parked while its own
+contract ran towards the first side's refund. Shown on two Blazecoin regtest nodes: a six-push claim is taken by a
+block, and the other side reads the secret and claims; with the old reader the same test ends parked.
+
 ## Not done yet
 
 - A public network: Litecoin testnet against a Blazecoin network that has the timelock rules.

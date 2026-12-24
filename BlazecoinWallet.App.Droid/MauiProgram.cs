@@ -56,6 +56,8 @@ public static class MauiProgram
 		builder.Services.AddSingleton<IPinLock, PreferencesPinLock>();
 		// The PIN guessing count survives a restart (before AddLiteWallet builds the limiter).
 		builder.Services.AddSingleton<IAttemptLimiterState, PreferencesAttemptLimiterState>();
+		// ... and its wait is served in time since the phone started, which the date setting does not move.
+		builder.Services.AddSingleton<IElapsedClock, DroidElapsedClock>();
 		// Real device biometric (before AddLiteWallet so it wins over NullBiometricAuth).
 		builder.Services.AddSingleton<IBiometricAuth, DroidBiometricAuth>();
 		// FLAG_SECURE while a recovery phrase or private key is on screen (before AddLiteWallet so it

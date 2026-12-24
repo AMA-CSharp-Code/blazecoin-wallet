@@ -82,7 +82,7 @@ public abstract class LiteUiTestBase : TestContext
         // flag reads "not verified" (bug-bounty report 2026-11-06), so say so, as a restore would have.
         if (vault.HasWalletAsync().GetAwaiter().GetResult()) svc.MarkBackupVerifiedAsync().GetAwaiter().GetResult();
         Services.AddSingleton(svc);
-        Services.AddSingleton<IChainReader>(reader); // pages (Watch, TxDetail) inject this directly
+        Services.AddSingleton<IChainReader>(reader); // TxDetail injects this directly
         Services.AddSingleton(scanner ?? new FakeScanner { IsAvailable = false });
         Services.AddSingleton<IUnitSettings>(units ?? new InMemoryUnitSettings());
         Services.AddSingleton<IExplorerSettings>(Explorer);
@@ -90,6 +90,7 @@ public abstract class LiteUiTestBase : TestContext
         Services.AddSingleton<ILabelStore, InMemoryLabelStore>();
         Services.AddSingleton<IAddressBook, InMemoryAddressBook>();
         Services.AddSingleton<IWatchList, InMemoryWatchList>();
+        Services.AddSingleton<IWatchBalances>(new WatchBalances(reader));
         Services.AddSingleton<IPinLock, InMemoryPinLock>();
         Services.AddSingleton<IBiometricAuth, NullBiometricAuth>();
         // A test that watches screen-capture protection registers its own guard before calling Wire.

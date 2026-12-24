@@ -144,7 +144,8 @@ public partial class ReadPathVerificationTests
     }
 
     /// <summary>The gateway-mode wallet service over one client, as the composition root wires it
-    /// (the client is also who a second opinion on spends and address use is asked of) — with the
+    /// (the client is also who a second opinion on spends and address use is asked of, and whose
+    /// coin listings tell a failed read from an empty one) — with the
     /// read-path queue and the spent-coin guard built HERE and handed in, unpaced and on the
     /// test's clock, instead of being reached for inside the service afterwards.</summary>
     private static LiteWalletService GatewayWallet(IndexerDataService indexer, IWalletStateStore store, Func<DateTime> clock,
@@ -154,7 +155,15 @@ public partial class ReadPathVerificationTests
         var checks = new ChainCheckQueue { Pace = TimeSpan.Zero, Clock = clock };
         var spends = new SpentCoinGuard(indexer, verifier);
         if (guardOnClock) spends.Clock = clock;
-        return new LiteWalletService(new MemoryVault(), indexer, indexer, null, null, verifier, store, null, indexer, checks, spends);
+        return new LiteWalletService(new MemoryVault(), indexer, indexer, null, null, verifier, store, null, indexer, checks, spends,
+            utxoLookup: indexer)
+        {
+            // As every head has it: the chain is known to reach the checkpoint the app ships, so the
+            // post-quantum fork is active (the fixture's coins sit above it too, at 4,300,000).
+            ShippedCheckpointHeight = HeaderChainSync.MainnetCheckpoint.Height,
+            // A wait before going back for unread addresses is served at once: no test waits on the wall clock.
+            RereadPause = (_, _) => Task.CompletedTask,
+        };
     }
 
     private static async Task PollAsync(IncomingPaymentWatcher watcher) => await watcher.PollOnceAsync();

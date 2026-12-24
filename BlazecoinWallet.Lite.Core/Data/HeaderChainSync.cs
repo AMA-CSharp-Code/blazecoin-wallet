@@ -112,7 +112,8 @@ public interface IHeaderCrossCheck
     Task<HeaderSecondOpinion> HeaderFromAnotherGatewayAsync(long height, IReadOnlyCollection<Uri> servedBy, CancellationToken ct = default);
 }
 
-/// <summary>How the last run of verified headers fared with a second gateway.</summary>
+/// <summary>How the last attempt to move the verified tip fared: with a second gateway, or — the
+/// last three — with the wallet's own rules for giving up blocks it has verified.</summary>
 public enum HeaderCorroboration
 {
     /// <summary>A second gateway served the same header hash at the run's top height; the tip moved.</summary>
@@ -123,6 +124,20 @@ public enum HeaderCorroboration
     Unavailable,
     /// <summary>Only one gateway is configured, so the run stood on its own proof-of-work; the tip moved.</summary>
     NoSecondGateway,
+    /// <summary>The feed said the wallet's newest block was replaced, but did not show a valid longer
+    /// chain from a block the wallet trusts; nothing was changed and the tip held (bug-bounty report 2026-12-23).</summary>
+    RollbackUnproven,
+    /// <summary>The chain the feed offers leaves the wallet's below the shipped checkpoint, or further
+    /// back than one rollback may go (<see cref="HeaderRollbackLimits.MaxDepth"/>); the tip held.</summary>
+    RollbackTooDeep,
+    /// <summary>This session has given up as many verified blocks as it may
+    /// (<see cref="HeaderRollbackLimits.MaxSessionDepth"/>); the tip held until the app is started
+    /// again. Apart from <see cref="RollbackTooDeep"/> because what the user can do about it differs
+    /// (review of 2026-12-23).</summary>
+    RollbackSessionSpent,
+    /// <summary>The feed served a header at a shipped anchor height that is not the shipped anchor's
+    /// block; everything it served with it was discarded and the tip held.</summary>
+    AnchorContradicted,
 }
 
 /// <summary>
@@ -242,8 +257,13 @@ public static class HeaderChainValidator
 /// tip. The verified height then bounds the maturity/confirmation display so a gateway can
 /// never make coins look MORE confirmed than real proof-of-work supports. A no-op when no
 /// header feed is available (personal-node / tests) — the wallet falls back to gateway data.
+/// <para>The tip moves BACK only for a chain, never for a contradiction (bug-bounty report
+/// 2026-12-23): the parts are <see cref="HeaderRunVerifier"/> (what makes a header acceptable,
+/// forward or in a replacement), <see cref="ReplacementChainReader"/> (the evidence a rollback
+/// needs), <see cref="RollbackBudget"/> (how far one may go) and, in this class, the decision
+/// (its methods are in HeaderChainSync.Rollback.cs) and the one commit path both directions share.</para>
 /// </summary>
-public sealed class HeaderChainSync
+public sealed partial class HeaderChainSync
 {
     /// <summary>The shipped anchor — a real mainnet block, refreshed at every lite release so a
     /// fresh install's forward sync stays short (harvested 2026-11-10 from the live daemon at tip
@@ -276,6 +296,12 @@ public sealed class HeaderChainSync
     private readonly Dictionary<string, long> _hashToHeight = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<long, string> _heightToHash = [];
     private HeaderCheckpoint _tip;
+    // The shipped checkpoint this chain stands on: the floor no rollback goes below.
+    private readonly HeaderCheckpoint _checkpoint;
+    private readonly HeaderRunVerifier _verifier;
+    private readonly ReplacementChainReader? _replacements;   // null with no feed to read one from
+    private readonly RollbackBudget _rollbackBudget = new();
+    private readonly RollbackClaims _rollbackClaims = new();
     private bool _loaded;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
 
@@ -306,7 +332,10 @@ public sealed class HeaderChainSync
         _state = state ?? new InMemoryWalletStateStore();
         _network = network ?? BlazecoinNetwork.Instance;
         _anchors = anchors ?? HeaderAnchors.Mainnet;
-        _tip = checkpoint ?? MainnetCheckpoint;
+        _checkpoint = checkpoint ?? MainnetCheckpoint;
+        _tip = _checkpoint;
+        _verifier = new HeaderRunVerifier(_network, _anchors, () => Clock());
+        _replacements = headers == null ? null : new ReplacementChainReader(headers, _verifier, ParseHeader, _checkpoint, BatchSize);
         Index(_tip);
     }
 
@@ -317,6 +346,13 @@ public sealed class HeaderChainSync
     /// <summary>This device's clock, for the rule that no header may be dated more than two hours
     /// ahead of it (tests move it).</summary>
     public Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>How far a rollback may go, each time and over the session (tests tighten it).</summary>
+    public HeaderRollbackLimits RollbackLimits
+    {
+        get => _rollbackBudget.Limits;
+        init => _rollbackBudget.Limits = value;
+    }
 
     /// <summary>The <see cref="LiteHdWallet.DeriveStateKey"/> purpose that seals the stored tip.</summary>
     public const string CheckpointSealPurpose = "header-checkpoint/v1";
@@ -410,18 +446,6 @@ public sealed class HeaderChainSync
     /// <summary>Raised when <see cref="IsSyncing"/> flips (start/end of a sync run).</summary>
     public event Action? SyncStateChanged;
 
-    /// <summary>Headers verified per slice before the sync yields to the host. On the
-    /// single-threaded browser WASM runtime a whole 250-header batch of scrypt work would
-    /// otherwise run as one uninterruptible chunk; slicing + a real timer yield between
-    /// slices keeps the UI painting and input live during the first catch-up
-    /// (the 2026-08-17 "first reload freezes ~2–3 min" finding).</summary>
-    private const int VerifySlice = 50;
-
-    /// <summary>A genuine event-loop yield. <c>Task.Yield()</c> does NOT return control to the
-    /// browser on WASM (it just re-queues on the same synchronization context), whereas a
-    /// 1 ms <c>Task.Delay</c> goes through a real timer and lets the renderer run.</summary>
-    private static Task YieldToHostAsync(CancellationToken ct) => Task.Delay(1, ct);
-
     /// <summary>True when a header feed is wired — the only mode where the verified tip means
     /// anything. False ⇒ every confirmation query falls straight back to the gateway value.</summary>
     public bool Available => _headers != null;
@@ -430,17 +454,33 @@ public sealed class HeaderChainSync
     public long VerifiedTipHeight => _tip.Height;
 
     /// <summary>
-    /// Confirmations for a coin at <paramref name="blockHeight"/>, never exceeding what the
-    /// verified tip supports. When the verified chain reaches the coin's block we return the
-    /// MORE CONSERVATIVE of the gateway's count and (verifiedTip − blockHeight + 1); a gateway
-    /// inflating confirmations to fake maturity is capped to the real PoW height. Falls back to
-    /// the gateway count when header sync is unavailable or hasn't reached the coin yet.
+    /// Confirmations for a coin at <paramref name="blockHeight"/>: the gateway's figure, never
+    /// more than the wallet can COUNT for that height (<see cref="CountableConfirmations"/>). A
+    /// gateway inflating confirmations to fake maturity is cut to what the wallet's own chain
+    /// supports. Without a header feed (the user's own node) the source's figure is returned as it is.
+    /// <para>It used to hand the gateway's figure back untouched whenever the verified tip was
+    /// below the block (bug-bounty report 2026-12-23): with the tip below a PROVEN coinbase — after
+    /// a rewind then, or at a start that has not caught up yet — a gateway saying "999" made a
+    /// coinbase with three confirmations mature, and it was picked for a spend.</para>
     /// </summary>
-    public int EffectiveConfirmations(int gatewayConfirmations, long blockHeight)
+    public int EffectiveConfirmations(int gatewayConfirmations, long blockHeight) =>
+        Available ? (int)Math.Min(gatewayConfirmations, CountableConfirmations(blockHeight)) : gatewayConfirmations;
+
+    /// <summary>
+    /// How many confirmations the wallet can vouch for at a height. Under the verified tip: tip −
+    /// height + 1. Above the tip but under the top of the shipped anchor table: the table is itself
+    /// proof that the chain reaches its top, so top − height + 1 (a deep block placed through a
+    /// shipped anchor really is that deep). Above both, or with no height at all, the wallet cannot
+    /// count: ONE, the least a block gives — enough for an ordinary coin, which needs one and must
+    /// still be proven to be spent, and never enough to ripen a coinbase. The caller takes the
+    /// smaller of this and the gateway's figure, so nothing is ever raised (0 stays unconfirmed).
+    /// </summary>
+    private long CountableConfirmations(long blockHeight)
     {
-        if (!Available || blockHeight <= 0 || _tip.Height < blockHeight) return gatewayConfirmations;
-        var verified = (int)Math.Min(int.MaxValue, _tip.Height - blockHeight + 1);
-        return Math.Min(gatewayConfirmations, verified);
+        if (blockHeight <= 0) return 1;
+        var tip = _tip.Height;
+        if (blockHeight <= tip) return tip - blockHeight + 1;
+        return blockHeight <= _anchors.MaxHeight ? _anchors.MaxHeight - blockHeight + 1 : 1;
     }
 
     /// <summary>
@@ -461,6 +501,7 @@ public sealed class HeaderChainSync
         try
         {
             await EnsureLoadedAsync();
+            RetellBlocksReplaced();
 
             var rolledBack = false;
             // Headers verified by proof-of-work but not yet committed: the run grows across batches
@@ -484,33 +525,36 @@ public sealed class HeaderChainSync
                 {
                     // Caught up to the tip (or the feed had nothing new): commit what the run holds.
                     if (run.Count > 0) await CommitRunAsync(run, topServedBy, ct);
+                    else await ReviewRollbackHoldAsync(ct);
                     break;
                 }
 
                 // The next header not building on our tip means one of two things: the feed is
                 // serving junk, or OUR tip block was orphaned in a reorg. Only the second can be
-                // fixed here — roll back to the nearest trusted anchor and re-sync from it — and
-                // without it the verified chain would stall at the orphan for ever. A feed that
-                // contradicts the run IT JUST SERVED is the first kind: the run is dropped unspent.
+                // fixed here — by following the chain that replaced it, once the feed has shown
+                // one (TryFollowReorgAsync) — and without it the verified chain would stall at the
+                // orphan for ever. A feed that contradicts the run IT JUST SERVED is the first
+                // kind: the run is dropped unspent.
                 if (!rolledBack && !LinksTo(raw[0], runTip.Hash))
                 {
-                    rolledBack = true; // once per sync: a feed that keeps contradicting itself gets no second rewind
+                    rolledBack = true; // once per sync: a feed that keeps contradicting itself gets no second look
                     if (run.Count > 0) break;
-                    if (await TryRollBackAsync(ct)) { runTip = _tip; continue; }
+                    if (await TryFollowReorgAsync(raw[0], ct)) { runTip = _tip; continue; }
                     break;
                 }
 
-                // Verify the batch in slices, yielding to the host between them (see VerifySlice).
-                string? error = null;
                 var before = run.Count;
-                for (var offset = 0; offset < raw.Count && error == null; offset += VerifySlice)
+                var step = await _verifier.ExtendAsync(runTip, raw, run, ct);
+                if (step.ContradictsShippedAnchor)
                 {
-                    var slice = raw.Skip(offset).Take(VerifySlice).ToList();
-                    var (newTip, sliceError) = HeaderChainValidator.Extend(runTip, slice, _network, run.Add, Clock());
-                    error = sliceError;
-                    runTip = newTip;
-                    await YieldToHostAsync(ct);
+                    // A block that is not the shipped one at a shipped anchor's height: this is not
+                    // the chain the app was built on, with or without a second gateway to say so.
+                    // Nothing of the run is kept, not even what came before that block.
+                    Hold(HeaderCorroboration.AnchorContradicted);
+                    break;
                 }
+                var error = step.Error;
+                runTip = step.Tip;
                 batchesInRun++;
                 if (run.Count > before) topServedBy = served.Source;   // this batch supplied the run's top
 
@@ -537,24 +581,40 @@ public sealed class HeaderChainSync
         }
     }
 
-    /// <summary>How the most recent run of verified headers fared with a second gateway (null until a
-    /// run has been put to one this session). <see cref="HeaderCorroboration.Contradicted"/> and
-    /// <see cref="HeaderCorroboration.Unavailable"/> mean the verified tip is being HELD below what
-    /// the feed served — the wallet keeps working on the older tip (confirmations read lower, never
-    /// higher) and asks again on the next sync.</summary>
+    /// <summary>How the most recent attempt to move the verified tip fared (null until one has been
+    /// judged this session, and again once a rollback claim the tip was held against is no longer
+    /// made). <see cref="HeaderCorroboration.Confirmed"/> and
+    /// <see cref="HeaderCorroboration.NoSecondGateway"/> mean it moved; every other value means the
+    /// verified tip is being HELD where it was — below what the feed served, or against the feed's
+    /// word that its newest blocks were replaced. The wallet keeps working on that tip (confirmations
+    /// read lower, never higher) and looks again on the next sync.</summary>
     public HeaderCorroboration? LastCorroboration { get; private set; }
 
-    /// <summary>True while the newest headers the feed served are being held back for want of a
-    /// second gateway's agreement (see <see cref="LastCorroboration"/>).</summary>
-    public bool TipHeld => LastCorroboration is HeaderCorroboration.Contradicted or HeaderCorroboration.Unavailable;
+    /// <summary>True while the verified tip is being held against what the feed served (see
+    /// <see cref="LastCorroboration"/>).</summary>
+    public bool TipHeld => LastCorroboration is { } state
+        && state is not (HeaderCorroboration.Confirmed or HeaderCorroboration.NoSecondGateway);
 
     /// <summary>Words for <see cref="TipHeld"/>, or null when the tip is not held.</summary>
     public string? TipHeldMessage => LastCorroboration switch
     {
-        HeaderCorroboration.Contradicted => "The newest headers from the gateway in use are not confirmed by a second gateway (it knows a different block at that height), so the verified chain is held where it was. If this persists, the gateway in use is serving a chain of its own.",
+        HeaderCorroboration.Contradicted => "The newest headers from the gateway in use are not confirmed by a second gateway (it knows a different block at that height), so the verified chain is held where it was. If this persists, the gateway in use is serving a chain of its own: switch gateway in Settings.",
         HeaderCorroboration.Unavailable => "The newest headers from the gateway in use could not be confirmed by a second gateway (none answered, or it has not seen those blocks yet), so the verified chain is held where it was until one does.",
+        HeaderCorroboration.RollbackUnproven => "The gateway in use says the newest block of the verified chain has been replaced, but it has not shown a valid longer chain to put in its place, so the verified chain is held where it is and nothing was discarded. A real reorganisation is followed as soon as its chain is the longer one. If this persists, the gateway in use is not serving the chain this wallet verified: switch gateway in Settings.",
+        HeaderCorroboration.RollbackTooDeep => "The gateway in use is serving a chain that leaves the verified chain further back than this wallet follows on a gateway's word (below the checkpoint built into the app, or too far below the newest verified block), so the verified chain is held where it is. Restarting the app does not change this. Switch gateway in Settings; if other gateways serve the same chain, update the app, which brings a newer checkpoint.",
+        HeaderCorroboration.RollbackSessionSpent => "Since the app was started the verified chain has given way to replacement chains as far as it does on a gateway's word, so it is held where it is and no further replacement is followed. Restart the app to carry on. If this happens again, the gateway in use keeps rewriting its chain: switch gateway in Settings.",
+        HeaderCorroboration.AnchorContradicted => "The gateway in use served a block that is not the one built into this app for its height, so none of its newest headers were accepted and the verified chain is held where it is. If this persists, the gateway in use is serving a chain of its own: switch gateway in Settings.",
         _ => null,
     };
+
+    /// <summary>Records why the tip is being held and says so (the hold is news even though the tip
+    /// did not move). Always false, so a refusal reads <c>return Hold(why);</c>.</summary>
+    private bool Hold(HeaderCorroboration why)
+    {
+        LastCorroboration = why;
+        SyncStateChanged?.Invoke();
+        return false;
+    }
 
     /// <summary>
     /// Commits a run of verified headers: the tip moves to the run's top, every header is indexed
@@ -563,24 +623,48 @@ public sealed class HeaderChainSync
     /// proof-of-work, which is where it stood before the report; with one that disagrees or is
     /// silent, nothing is committed and the caller stops — the run is re-fetched and re-asked on the
     /// next sync. Returns true when the tip moved.
+    /// <para>A chain that REPLACES the wallet's newest blocks goes through here too
+    /// (<paramref name="replacing"/> says from where), so it is put to the second gateway on
+    /// the same terms as a forward run and nothing is forgotten before the verdict (bug-bounty
+    /// report 2026-12-23). What the orphaned branch placed above the fork point is then dropped and
+    /// the replacement indexed as ONE step for readers. On disk the order is the forward one,
+    /// anchors then tip, and each stopping point is a state the next start can stand on: before
+    /// both, the old chain whole; between them, the OLD tip — at its own height, never rewound —
+    /// beside the anchors of the chain that was accepted, and the next sync follows the
+    /// reorganisation again from the evidence; after both, the new chain. The other order could
+    /// leave a new tip over the orphaned branch's anchors, which nothing would ever correct.</para>
+    /// <para>Whoever keeps PROOFS made against the replaced blocks is told inside that one step
+    /// (<see cref="BlocksReplaced"/>, review of 2026-12-23), so that no reader ever finds the new
+    /// chain beside a proof of the old one.</para>
     /// </summary>
-    private async Task<bool> CommitRunAsync(List<HeaderCheckpoint> run, Uri? topServedBy, CancellationToken ct)
+    private async Task<bool> CommitRunAsync(List<HeaderCheckpoint> run, Uri? topServedBy, CancellationToken ct,
+        ReplacedBlocks? replacing = null)
     {
-        var top = run[^1];
-        var verdict = await CorroborateAsync(top, topServedBy, ct);
+        var verdict = await CorroborateAsync(run[^1], topServedBy, ct);
+        if (verdict is HeaderCorroboration.Contradicted or HeaderCorroboration.Unavailable) return Hold(verdict);
         LastCorroboration = verdict;
-        if (verdict is HeaderCorroboration.Contradicted or HeaderCorroboration.Unavailable)
-        {
-            SyncStateChanged?.Invoke(); // the hold is news even though the tip did not move
-            return false;
-        }
+        _rollbackClaims.Forget();   // the tip moves: whatever was claimed about the old one is history
 
-        foreach (var verified in run) Index(verified);
-        _tip = top;
+        if (replacing is { } replaced)
+            lock (_indexLock)
+            {
+                ForgetAbove(replaced.ForkHeight);
+                Adopt(run);
+                TellBlocksReplaced(replaced.StillSharedUpTo);
+            }
+        else
+            Adopt(run);
         await PersistAnchorsAsync(); // before the tip, so a crash never leaves the tip ahead of its anchors
         await PersistTipAsync();
         TipAdvanced?.Invoke();
         return true;
+    }
+
+    /// <summary>Indexes a committed run and moves the tip to its top.</summary>
+    private void Adopt(List<HeaderCheckpoint> run)
+    {
+        foreach (var verified in run) Index(verified);
+        _tip = run[^1];
     }
 
     private async Task<HeaderCorroboration> CorroborateAsync(HeaderCheckpoint top, Uri? topServedBy, CancellationToken ct)
@@ -662,7 +746,15 @@ public sealed class HeaderChainSync
             serialized = string.Join(",", _learnedAnchors.Select(a => $"{a.Key}:{a.Value}"));
             _anchorsDirty = false;
         }
-        await _state.SetHeaderAnchorsAsync(SealedValue.Seal(key, serialized));
+        try { await _state.SetHeaderAnchorsAsync(SealedValue.Seal(key, serialized)); }
+        catch
+        {
+            // Not written, so still owed — and owed BEFORE any later tip: the flag used to stay
+            // cleared, and the next commit then wrote its tip over anchors that were never stored
+            // (after a reorganisation: over the orphaned branch's).
+            lock (_indexLock) _anchorsDirty = true;
+            throw;
+        }
     }
 
     private static IEnumerable<(long Height, string Hash)> ParseAnchors(string? serialized)
@@ -776,71 +868,6 @@ public sealed class HeaderChainSync
             return Same(header.HashPrevBlock.ToString(), prevHash);
         }
         catch { return false; }
-    }
-
-    /// <summary>
-    /// Reorg recovery. Asks the feed for the header AT our tip's height: the same hash means our
-    /// tip stands (the feed served a bad next header — nothing to do); a different hash means our
-    /// tip block was orphaned. Then the tip is rewound to the nearest trusted anchor below it —
-    /// shipped or learned — whose header the feed must reproduce hash-for-hash (so the rebuilt
-    /// checkpoint's bits/time are authentic), everything verified above that height is forgotten,
-    /// and the caller re-syncs forward. A reorg deeper than the distance to that anchor (≥ 1,000
-    /// blocks on mainnet) is not recovered — that is a chain emergency, not a lite-wallet job.
-    /// </summary>
-    private async Task<bool> TryRollBackAsync(CancellationToken ct)
-    {
-        if (_headers == null) return false;
-        var old = _tip;
-
-        var atTip = await _headers.GetHeadersAsync(old.Height, 1, ct);
-        if (atTip.Count == 0 || ParseHeader(atTip[0]) is not { } feedTip) return false;
-        if (Same(feedTip.GetHash().ToString(), old.Hash)) return false; // our tip is canonical
-
-        var (height, hash) = NearestTrustedBelow(old.Height);
-        if (height < 1) return false;
-        var atAnchor = await _headers.GetHeadersAsync(height, 1, ct);
-        if (atAnchor.Count == 0 || ParseHeader(atAnchor[0]) is not { } anchorHeader) return false;
-        if (!Same(anchorHeader.GetHash().ToString(), hash)) return false; // the anchor itself is contradicted: give up
-
-        var time = anchorHeader.BlockTime.ToUnixTimeSeconds();
-        // Phoenix anchor fields: constants once the chain is past H_A (carried from the old tip),
-        // recaptured by the forward sync when the rewind lands before the fork.
-        var (anchorBits, anchorParentTime) = height >= BlazecoinDifficulty.PhoenixActivationHeight
-            ? (old.AnchorBits, old.AnchorParentTime)
-            : (0u, height == BlazecoinDifficulty.PhoenixActivationHeight - 1 ? time : 0L);
-        var rewound = new HeaderCheckpoint(height, anchorHeader.GetHash().ToString(), anchorHeader.Bits.ToCompact(), time, anchorBits, anchorParentTime);
-
-        lock (_indexLock)
-        {
-            foreach (var h in _heightToHash.Keys.Where(k => k > height).ToList())
-                if (_heightToHash.Remove(h, out var gone)) _hashToHeight.Remove(gone);
-            foreach (var h in _linkedHeightToHash.Keys.Where(k => k > height).ToList())
-                if (_linkedHeightToHash.Remove(h, out var gone)) _linkedHashToHeight.Remove(gone);
-            foreach (var h in _learnedAnchors.Keys.Where(k => k > height).ToList())
-                _learnedAnchors.Remove(h);
-            _anchorsDirty = true;
-        }
-        _tip = rewound;
-        Index(_tip);
-        await PersistAnchorsAsync();
-        await PersistTipAsync();
-        TipAdvanced?.Invoke(); // moved, not advanced — subscribers just re-read the tip
-        return true;
-    }
-
-    /// <summary>The highest trusted anchor strictly below <paramref name="height"/>, or (-1, "") if none.</summary>
-    private (long Height, string Hash) NearestTrustedBelow(long height)
-    {
-        var best = (Height: -1L, Hash: string.Empty);
-        lock (_indexLock)
-        {
-            foreach (var (h, hash) in _learnedAnchors)
-                if (h < height) best = (h, hash);
-        }
-        var shipped = (height - 1) / _anchors.Interval * _anchors.Interval;
-        if (height > 0 && shipped > best.Height && _anchors.HashAt(shipped) is { } shippedHash)
-            best = (shipped, shippedHash);
-        return best;
     }
 
     private BlockHeader? ParseHeader(string rawHeaderHex)

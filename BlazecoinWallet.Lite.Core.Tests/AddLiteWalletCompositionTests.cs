@@ -109,6 +109,54 @@ public class AddLiteWalletCompositionTests
         Assert.NotNull(sp.GetRequiredService<LiteWalletService>());
     }
 
+    /// <summary>Answers every request the same way.</summary>
+    private sealed class OneAnswer(System.Net.HttpStatusCode status, string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") });
+    }
+
+    private sealed class WordsVault : ISeedVault
+    {
+        public Task<bool> HasWalletAsync() => Task.FromResult(true);
+        public Task SaveMnemonicAsync(string m) => Task.CompletedTask;
+        public Task<string?> LoadMnemonicAsync() => Task.FromResult<string?>(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about");
+        public Task ClearAsync() => Task.CompletedTask;
+    }
+
+    [Theory]
+    [InlineData(false)]    // gateway mode
+    [InlineData(true)]     // the user's own node
+    public async Task Every_head_is_wired_so_that_a_failed_coin_read_is_not_an_empty_wallet(bool personalNode)
+    {
+        // Bug-bounty report 2026-12-23. The wallet service takes the lookup that tells the two
+        // apart as a constructor argument; left out, every answer would be taken as an answer again.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<ISeedVault, WordsVault>();
+        services.AddLiteWallet(new LiteWalletOptions
+        {
+            GatewayUrls = ["https://gw.test/"],
+            UsePersonalNode = personalNode,
+            PersonalNode = personalNode ? new PersonalNodeOptions("http://127.0.0.1:55413/", RpcUser: "u", RpcPassword: "p") : null,
+            DisableHeaderChainSync = true,
+            InnerHandlerFactory = () => new OneAnswer(System.Net.HttpStatusCode.ServiceUnavailable, """{"error":"not ready"}"""),
+        });
+        using var sp = services.BuildServiceProvider();
+
+        Assert.Same(sp.GetRequiredService<IChainReader>(), sp.GetRequiredService<IUtxoLookup>());
+        var wallet = sp.GetRequiredService<LiteWalletService>();
+        wallet.LookAheadOnFirstRead = false;                             // only the wallet's own read is of interest here
+        Assert.True(await wallet.UnlockAsync());
+
+        var read = await wallet.ReadAllUtxosAsync();
+
+        Assert.False(read.Complete);
+        Assert.Empty(read.Coins);
+        Assert.True((await wallet.GetBalanceBreakdownAsync()).Incomplete);
+    }
+
     [Fact]
     public void Personal_node_mode_without_options_fails_fast()
     {

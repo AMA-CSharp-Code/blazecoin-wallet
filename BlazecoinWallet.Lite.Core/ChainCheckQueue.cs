@@ -48,6 +48,9 @@ internal sealed class ChainCheckQueue : IDisposable
     private readonly ConcurrentDictionary<string, Task<Outcome>> _running = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Item> _waiting = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _workerGate = new();
+    // A result is recorded, and results are forgotten, under this gate: the two never interleave.
+    private readonly object _recordGate = new();
+    private int _era;   // moved on by Forget; a check that began in an earlier one is not recorded
     private CancellationTokenSource _lifetime = new();
     private Task _worker = Task.CompletedTask;
     private bool _workerRunning;   // guarded by _workerGate, so "queue empty" and "worker gone" are one decision
@@ -79,6 +82,29 @@ internal sealed class ChainCheckQueue : IDisposable
 
     /// <summary>Adopts a result proven in an earlier session (persisted by the caller).</summary>
     public void Seed(string key, long value) => _verified[key] = value;
+
+    /// <summary>The words a check ends with when what it was checked against changed under it.</summary>
+    internal const string OvertakenMessage =
+        "The verified chain changed while this was being checked, so it is checked again.";
+
+    /// <summary>
+    /// Forgets the proven results <paramref name="gone"/> picks out, because what they were proven
+    /// against has changed (review of 2026-12-23: a coin proven in a block that a reorganisation then
+    /// replaced stayed "verified" here for the rest of the session, and was counted and announced).
+    /// Every recorded failure goes too — it was a failure against the old state, and its back-off
+    /// would only delay the check against the new one — and a check in flight is not recorded when
+    /// it ends: it looked at the old state. Those claims are simply due again.
+    /// </summary>
+    public void Forget(Func<string, bool> gone)
+    {
+        lock (_recordGate)
+        {
+            _era++;
+            foreach (var key in _verified.Keys)
+                if (gone(key)) _verified.TryRemove(key, out _);
+            _failed.Clear();
+        }
+    }
 
     /// <summary>Every proven result whose key starts with <paramref name="prefix"/>.</summary>
     public IReadOnlyList<KeyValuePair<string, long>> Verified(string prefix) =>
@@ -198,6 +224,7 @@ internal sealed class ChainCheckQueue : IDisposable
         try
         {
             await Task.Yield();   // never run a check on the caller's stack
+            var era = Volatile.Read(ref _era);
             try
             {
                 outcome = await item.Check(lifetime);
@@ -213,15 +240,20 @@ internal sealed class ChainCheckQueue : IDisposable
 
             if (!lifetime.IsCancellationRequested)
             {
-                if (outcome.Ok)
+                lock (_recordGate)
                 {
-                    _verified[item.Key] = outcome.Value;
-                    _failed.TryRemove(item.Key, out _);
-                }
-                else
-                {
-                    var attempts = (_failed.TryGetValue(item.Key, out var prior) ? prior.Attempts : 0) + 1;
-                    _failed[item.Key] = new Failure(attempts, Clock() + BackOff(attempts), outcome.Error);
+                    if (era != _era)
+                        outcome = new Outcome(false, 0, OvertakenMessage);   // not recorded either way: due again at once
+                    else if (outcome.Ok)
+                    {
+                        _verified[item.Key] = outcome.Value;
+                        _failed.TryRemove(item.Key, out _);
+                    }
+                    else
+                    {
+                        var attempts = (_failed.TryGetValue(item.Key, out var prior) ? prior.Attempts : 0) + 1;
+                        _failed[item.Key] = new Failure(attempts, Clock() + BackOff(attempts), outcome.Error);
+                    }
                 }
             }
         }

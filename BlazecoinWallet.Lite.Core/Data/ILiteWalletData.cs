@@ -81,7 +81,12 @@ public sealed record LiteBroadcastResult(bool Success, string? TxId, string? Err
 /// <summary>One output, and the gateway whose listing put it in front of the wallet.</summary>
 /// <param name="Source">The gateway that listed the coin (<see cref="LiteChainUtxo.Source"/>); null
 /// when there is no failover list to tell gateways apart.</param>
-public sealed record LiteOutpoint(string TxId, int Vout, Uri? Source = null);
+public sealed record LiteOutpoint(string TxId, int Vout, Uri? Source = null)
+{
+    /// <summary>THE text an output is known by wherever outputs are looked up ("txid:vout"); compared
+    /// ignoring the txid's letter case. Written once: it was built three ways (review of 2026-12-23).</summary>
+    public static string Key(string txId, int vout) => $"{txId}:{vout}";
+}
 
 /// <summary>A gateway's claim that an output was spent, with the evidence it served: the spending
 /// transaction and its merkle proof. A claim only — <see cref="LiteTxVerifier.VerifySpend"/> decides.</summary>

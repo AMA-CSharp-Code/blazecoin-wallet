@@ -35,6 +35,14 @@ dotnet publish -f net10.0-windows10.0.19041.0 -c Release -p:PublishProfile=win-x
 The publish is self-contained (~350 MB); the target machine needs only the WebView2 runtime, which the
 installer bootstraps if absent.
 
+## Using a node you run yourself
+
+Since 2.0.26 the desktop wallet talks only to a `blazecoind` it started itself (or that another window of
+the same wallet started). If you start the node yourself, as a service or from a script, start the wallet
+with `--externaldaemon=1` on its command line: that is your word that whatever answers on the node's RPC
+port is your node. Without it the wallet shows "Another program is using the wallet's port" and sends
+that program nothing.
+
 ## Building the lite wallet
 
 ```powershell
@@ -47,8 +55,9 @@ WebAssembly bundle behind any HTTPS host.
 
 ## Tests
 
-`BlazecoinWallet.Core.Tests`, `BlazecoinWallet.Lite.Core.Tests`, `BlazecoinWallet.Lite.UI.Tests` and
-`BlazecoinWallet.Lite.Gateway.Tests` — including the Phoenix-413 vector set shared with the node.
+`BlazecoinWallet.Core.Tests`, `BlazecoinWallet.Desktop.Tests`, `BlazecoinWallet.Lite.Core.Tests`,
+`BlazecoinWallet.Lite.UI.Tests` and `BlazecoinWallet.Lite.Gateway.Tests` — including the Phoenix-413 vector set
+shared with the node.
 
 ## Licence and disclaimer
 

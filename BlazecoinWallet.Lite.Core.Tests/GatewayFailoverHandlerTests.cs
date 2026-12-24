@@ -7,8 +7,9 @@ namespace BlazecoinWallet.Lite.Tests;
 /// <summary>
 /// The client-side gateway failover contract (Electrum model): dead gateways are skipped,
 /// the last good one is remembered (sticky), request bodies survive the retry intact, an
-/// HTTP error response is an ANSWER (never a failover trigger), and when every gateway is
-/// down the delivery failure propagates.
+/// HTTP error response is an ANSWER (never a failover trigger) — except a server error to a
+/// READ, which is "I cannot tell you" and goes to the next gateway once (bug-bounty report
+/// 2026-12-23) — and when every gateway is down the delivery failure propagates.
 /// </summary>
 public class GatewayFailoverHandlerTests
 {
@@ -111,6 +112,181 @@ public class GatewayFailoverHandlerTests
         Assert.Equal(new[] { "a.test", "b.test" }, transport.Calls); // both were tried
     }
 
+    // ── a server error is not an answer to a read (bug-bounty report 2026-12-23) ──
+
+    private static Func<HttpResponseMessage> Answers(HttpStatusCode status, string body = "") =>
+        () => new HttpResponseMessage(status) { Content = new StringContent(body) };
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]      // the gateway's own "index not ready"
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public async Task A_server_error_to_a_read_goes_to_the_next_gateway_which_becomes_sticky(HttpStatusCode error)
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(error, "from-a");
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.OK, "from-b");
+        var client = Client(transport, "https://a.test/", "https://b.test/");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "indexer/api/address/B/utxos");
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal("from-b", await response.Content.ReadAsStringAsync());   // was a's error, and b never asked
+        Assert.Equal(new[] { "a.test", "b.test" }, transport.Calls);          // each gateway once
+        Assert.True(request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var by));
+        Assert.Equal(new Uri("https://b.test/"), by);
+
+        transport.Calls.Clear();
+        await client.GetStringAsync("indexer/api/y");
+        Assert.Equal(new[] { "b.test" }, transport.Calls);                    // the one that works is kept
+    }
+
+    [Fact]
+    public async Task When_every_gateway_answers_a_server_error_the_first_is_handed_back_and_the_preference_stays()
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(HttpStatusCode.ServiceUnavailable, "a-not-ready");
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.InternalServerError, "b-broke");
+        transport.Hosts["c.test"] = Answers(HttpStatusCode.BadGateway, "c-proxy");
+        var client = Client(transport, "https://a.test/", "https://b.test/", "https://c.test/");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "indexer/api/x");
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("a-not-ready", await response.Content.ReadAsStringAsync());   // still readable: not disposed
+        Assert.Equal(new[] { "a.test", "b.test", "c.test" }, transport.Calls);     // once each, no second lap
+        Assert.True(request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var by));
+        Assert.Equal(new Uri("https://a.test/"), by);
+
+        transport.Calls.Clear();
+        transport.Hosts["a.test"] = Answers(HttpStatusCode.OK, "a-back");
+        Assert.Equal("a-back", await client.GetStringAsync("indexer/api/y"));
+        Assert.Equal(new[] { "a.test" }, transport.Calls);                         // a is still asked first
+    }
+
+    [Fact]
+    public async Task A_server_error_then_an_unreachable_gateway_hands_back_the_error_not_an_exception()
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(HttpStatusCode.ServiceUnavailable);
+        var client = Client(transport, "https://a.test/", "https://b.test/");      // b: no route
+
+        using var response = await client.GetAsync("indexer/api/x");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(new[] { "a.test", "b.test" }, transport.Calls);
+    }
+
+    [Fact]
+    public async Task An_unreachable_gateway_then_a_server_error_hands_back_the_error_and_the_preference_stays()
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.InternalServerError);
+        var client = Client(transport, "https://a.test/", "https://b.test/");      // a: no route
+
+        using var response = await client.GetAsync("indexer/api/x");
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+
+        transport.Calls.Clear();
+        using var again = await client.GetAsync("indexer/api/y");
+        Assert.Equal(new[] { "a.test", "b.test" }, transport.Calls);               // b did not become "what works"
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]         // "slow down" is an answer, not a reason to ask next door
+    [InlineData(HttpStatusCode.NotFound)]                // "never seen"
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.UnprocessableEntity)]
+    public async Task A_client_error_to_a_read_is_an_answer_and_nobody_else_is_asked(HttpStatusCode answer)
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(answer);
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.OK);
+        var client = Client(transport, "https://a.test/", "https://b.test/");
+
+        for (var i = 0; i < 3; i++)
+        {
+            using var response = await client.GetAsync("indexer/api/address/B/utxos");
+            Assert.Equal(answer, response.StatusCode);
+        }
+
+        Assert.Equal(new[] { "a.test", "a.test", "a.test" }, transport.Calls);     // b never consulted, a not retried
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task A_server_error_to_a_broadcast_is_left_to_the_broadcasts_own_rule(HttpStatusCode error)
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(error);
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.OK);
+        var client = Client(transport, "https://a.test/", "https://b.test/");
+
+        using var response = await client.PostAsync("api/tx/broadcast",
+            new StringContent("{\"hex\":\"cafe\"}", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(error, response.StatusCode);                                  // not sent twice by this handler
+        Assert.Equal(new[] { "a.test" }, transport.Calls);
+    }
+
+    [Fact]
+    public async Task A_second_opinion_passes_over_a_server_error_without_moving_the_preference()
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(HttpStatusCode.OK, "from-a");
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.ServiceUnavailable, "b-not-ready");
+        transport.Hosts["c.test"] = Answers(HttpStatusCode.OK, "from-c");
+        var client = Client(transport, "https://a.test/", "https://b.test/", "https://c.test/");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "indexer/api/outputs/spends?o=x:0");
+        request.Options.Set(GatewayRouting.Exclude, [new Uri("https://a.test/")]);
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal("from-c", await response.Content.ReadAsStringAsync());
+        Assert.Equal(new[] { "b.test", "c.test" }, transport.Calls);               // a was never asked: it is the one being checked
+        Assert.True(request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var by));
+        Assert.Equal(new Uri("https://c.test/"), by);
+
+        transport.Calls.Clear();
+        Assert.Equal("from-a", await client.GetStringAsync("indexer/api/y"));
+        Assert.Equal(new[] { "a.test" }, transport.Calls);                         // ordinary reads still start at a
+    }
+
+    [Fact]
+    public async Task A_second_opinion_with_only_a_server_error_to_show_hands_that_back()
+    {
+        var transport = new ScriptedTransport();
+        transport.Hosts["a.test"] = Answers(HttpStatusCode.OK);
+        transport.Hosts["b.test"] = Answers(HttpStatusCode.ServiceUnavailable);
+        var client = Client(transport, "https://a.test/", "https://b.test/");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "indexer/api/headers/5?count=1");
+        request.Options.Set(GatewayRouting.Exclude, [new Uri("https://a.test/")]);
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);      // b's reply, as it always was
+        Assert.Equal(new[] { "b.test" }, transport.Calls);
+        Assert.True(request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var by));
+        Assert.Equal(new Uri("https://b.test/"), by);
+    }
+
+    [Fact]
+    public async Task The_callers_cancellation_after_a_server_error_is_still_the_callers_cancellation()
+    {
+        var transport = new StallingTransport { StallHost = "b.test" };
+        transport.ErrorHost = "a.test";
+        using var client = BudgetedClient(transport, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10),
+            "https://a.test/", "https://b.test/");
+        using var caller = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetAsync("indexer/api/x", caller.Token));
+
+        Assert.Equal(new[] { "a.test", "b.test" }, transport.Calls);
+    }
+
 
     // ── per-attempt budgets (RequestTimeoutHandler sits INSIDE the failover, 2026-10-27) ──
 
@@ -120,12 +296,15 @@ public class GatewayFailoverHandlerTests
         public readonly List<string> Calls = [];
         public readonly List<RequestBudget?> BudgetsSeen = [];
         public string? StallHost;
+        /// <summary>A host that answers 503 at once.</summary>
+        public string? ErrorHost;
         public TimeSpan Stall = TimeSpan.FromSeconds(10);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls.Add(request.RequestUri!.Host);
             BudgetsSeen.Add(request.Options.TryGetValue(RequestTimeoutHandler.Budget, out var b) ? b : null);
+            if (request.RequestUri.Host == ErrorHost) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             if (request.RequestUri.Host == StallHost) await Task.Delay(Stall, ct);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("from-" + request.RequestUri.Host) };
         }

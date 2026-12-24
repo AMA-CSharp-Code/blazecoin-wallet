@@ -24,7 +24,7 @@ public sealed record PersonalNodeOptions(
 /// daemon has no address index — history returns empty) and no rich totals (the summary
 /// carries the live balance only).
 /// </summary>
-public sealed class PersonalNodeDataService : ILiteWalletData
+public sealed class PersonalNodeDataService : ILiteWalletData, IAddressLookup, IUtxoLookup
 {
     private readonly HttpClient _http;
     private readonly PersonalNodeOptions _options;
@@ -43,25 +43,38 @@ public sealed class PersonalNodeDataService : ILiteWalletData
     /// <summary>A bare daemon has no address index — history is UNSUPPORTED, not empty (F2).</summary>
     public bool SupportsHistory => false;
 
-    public async Task<LiteAddressSummary?> GetAddressAsync(string address, CancellationToken ct = default)
+    public async Task<LiteAddressSummary?> GetAddressAsync(string address, CancellationToken ct = default) =>
+        (await LookUpAddressAsync(address, ct)).Summary;
+
+    public async Task<AddressLookup> LookUpAddressAsync(string address, CancellationToken ct = default)
     {
-        var utxos = await GetUtxosAsync(address, ct);
-        if (utxos.Count == 0) return null;
+        var utxos = await ScanAsync(address, ct);
+        if (utxos == null) return default;                  // the node did not answer
+        if (utxos.Count == 0) return new(true, null);
         var balance = utxos.Sum(u => u.Amount);
         // TxCount is what restore discovery reads ("has this address been used?"). A bare daemon
         // cannot count spent history, but coins sitting on the address ARE activity: report the
         // transactions that funded them. It was a constant 0, so a restore in personal-node mode
         // found nothing past the first address (bug-bounty report 2026-11-18).
         var fundingTxs = utxos.Select(u => u.TxId).Distinct(StringComparer.OrdinalIgnoreCase).Count();
-        return new LiteAddressSummary(balance, TotalReceived: 0, TotalSent: 0, TxCount: fundingTxs);
+        return new(true, new LiteAddressSummary(balance, TotalReceived: 0, TotalSent: 0, TxCount: fundingTxs));
     }
 
-    public async Task<IReadOnlyList<LiteChainUtxo>> GetUtxosAsync(string address, CancellationToken ct = default)
+    public async Task<IReadOnlyList<LiteChainUtxo>> GetUtxosAsync(string address, CancellationToken ct = default) =>
+        await ScanAsync(address, ct) ?? [];
+
+    /// <summary>The same scan, with a scan that failed told apart from an address that holds
+    /// nothing (<see cref="IUtxoLookup"/>; bug-bounty report 2026-12-23).</summary>
+    public async Task<UtxoLookup> LookUpUtxosAsync(string address, CancellationToken ct = default) =>
+        await ScanAsync(address, ct) is { } utxos ? new(true, utxos) : UtxoLookup.NotAnswered;
+
+    /// <summary>The address's unspent outputs from the node's own chainstate; null when the scan failed.</summary>
+    private async Task<List<LiteChainUtxo>?> ScanAsync(string address, CancellationToken ct)
     {
         try
         {
             var result = await CallAsync("scantxoutset", ct, "start", new object[] { $"addr({address})" });
-            if (!result.TryGetProperty("success", out var ok) || !ok.GetBoolean()) return [];
+            if (!result.TryGetProperty("success", out var ok) || !ok.GetBoolean()) return null;
 
             var tipHeight = result.GetProperty("height").GetInt64();
             var list = new List<LiteChainUtxo>();
@@ -82,7 +95,7 @@ public sealed class PersonalNodeDataService : ILiteWalletData
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Personal-node UTXO scan failed");
-            return [];
+            return null;
         }
     }
 

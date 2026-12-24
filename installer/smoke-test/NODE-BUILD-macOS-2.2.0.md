@@ -1,0 +1,15 @@
+# macOS node 2.2.0 — node-only build record (2026-12-14)
+
+STATUS: BUILT on the Mac; PUBLISHED from the dev box as `v2.2.0-macos` on blazecoin-core, 2026-12-14 13:51:07Z, with SHA256SUMS and SHA256SUMS.asc. GitHub's digest for the public file equals the sha256 below. No release, tag or upload was made from the Mac. Superseded by 2.2.1 on 2026-12-16 (`NODE-BUILD-macOS-2.2.1.md`).
+
+Build brief (pasted by Andrew from the PC): Core `blazecoin-v2` must be exactly d5d85b80bd; `src/config/bitcoin-config.h` must say PACKAGE_VERSION "2.2.0"; run the node step of `installer/Build-MacRelease.sh` as for 2.1.6; check `blazecoind --version` on both architectures; report the archive's size and sha256 line; create no release or tag and push nothing; show any script fix and wait before committing.
+
+- Tip verified before building: Core d5d85b80bd, PACKAGE_VERSION "2.2.0" (Fork 3a Timelocks at block 4,750,000), working tree clean.
+- The script had no node-only mode: the 2.1.6 archive came out of a full wallet run. Added `--node-only` (25 lines): steps 1 and 3b only, no wallet. The run is named after the node's own version read from the Core clone's `configure.ac` (`node-2.2.0`), so it works in `~/blz-mac-build-node-2.2.0` and `~/blz-mac-release/node-2.2.0` and cannot touch a wallet release's folders or cached node. A full run is unchanged. Diff shown first; committed as af7e485 on Andrew's go-ahead.
+- Result: `Blazecoin-Core-V2.2.0-macos-universal.tar.gz`, 11,802,104 bytes
+  sha256 a5ad160dfebc0942fbe7819b8603332307f8acf463cd07e482aba887aa094144
+  Contents: blazecoin-2.2.0/{blazecoind, blazecoin-cli, blazecoin.conf, README.txt}; no AppleDouble (._) entries; both binaries universal (x86_64 + arm64) and ad-hoc signed.
+- `blazecoind --version` prints "Blazecoin Core version v2.2.0" for arm64 on the build Mac and for x86_64 on the Intel Mac (the build Mac has no Rosetta, so the Intel slice is run on the Intel Mac).
+- Sent to the PC over the LAN from a temporary web server on this Mac serving only that one file; fetched with HTTP 200; server stopped and its folder removed.
+- Installed on both Macs afterwards at Andrew's request, about two hours after the release, as a LOCAL repack (there is no wallet release with this node): the published 2.0.25 wallet zip (sha256 f6286eec…c80b2c) with `blazecoind` and `blazecoin-cli` replaced by the 2.2.0 ones and the app signed again the way the script signs it (nested binaries, then the bundle with the entitlements; `codesign --verify --deep --strict` OK, app-sandbox false). The wallet is still 2.0.25. Both nodes report `/Blazecoin:2.2.0/` (version 20200), started on their existing data with no rescan and reached the tip, block 4,514,100, with 7 and 6 peers; no error or invalid-block lines in the build Mac's node log. The repacked app is not a release file and is not to be published. To go back: install the 2.0.25 zip again (node 2.1.6).
+- NOT exercised by me: the wallet's pages by hand on either Mac after the node change; any Fork 3a behaviour (it starts at block 4,750,000).

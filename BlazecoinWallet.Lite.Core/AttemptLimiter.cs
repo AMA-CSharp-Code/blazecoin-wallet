@@ -1,30 +1,5 @@
 namespace BlazecoinWallet.Lite;
 
-/// <summary>What the guessing limit remembers between tries.</summary>
-/// <param name="Misses">Misses since the last wait (or the last right answer).</param>
-/// <param name="Trips">Waits earned in a row with no right answer in between.</param>
-/// <param name="LockedUntilUtc">When the current wait ends.</param>
-public sealed record AttemptState(int Misses, int Trips, DateTime LockedUntilUtc)
-{
-    public static readonly AttemptState None = new(0, 0, DateTime.MinValue);
-}
-
-/// <summary>Where the guessing limit keeps its count. A head with durable storage registers one
-/// that survives a restart of the app, so closing and reopening it does not buy fresh tries.</summary>
-public interface IAttemptLimiterState
-{
-    AttemptState Load();
-    void Save(AttemptState state);
-}
-
-/// <summary>Process-lifetime state: the default, and what the tests use.</summary>
-public sealed class InMemoryAttemptLimiterState : IAttemptLimiterState
-{
-    private AttemptState _state = AttemptState.None;
-    public AttemptState Load() => _state;
-    public void Save(AttemptState state) => _state = state;
-}
-
 /// <summary>
 /// The one policy for guessing at the wallet's secrets: <see cref="MaxMisses"/> misses buy a
 /// wait (audit round-3 C2: PBKDF2 blunts offline brute force, this bounds guessing online). One
@@ -37,6 +12,11 @@ public sealed class InMemoryAttemptLimiterState : IAttemptLimiterState
 /// (bug-bounty report 2026-11-18: a flat 30 s wait held only in memory let a 4-digit PIN be tried
 /// through in under 17 hours, less with restarts). With the schedule, the whole 4-digit space
 /// takes about 83 days of unattended trying. A right answer clears everything.</para>
+/// <para>The wait is served in time that has really passed (<see cref="IElapsedClock"/>), not by the
+/// date the device shows: setting the clock forward used to end it at once (bug-bounty report
+/// 2026-12-19). When the counter starts over (the phone was restarted; on a head without a
+/// counter of its own, the app was), nobody can say how long that took, so what was left at the
+/// last look is served from there.</para>
 /// <para><b>What this is not</b> (stated after a bug-bounty report, 2026-11-30): a defence against
 /// someone who can read or change this app's storage. The count is a plain entry, and deleting it
 /// starts the count again. That is left as it is on purpose, because nothing kept on the device
@@ -68,27 +48,35 @@ public sealed class AttemptLimiter : IForgottenWithWallet
 
     private readonly object _gate = new();
     private readonly IAttemptLimiterState _store;
+    private readonly IElapsedClock _clock;
 
-    public AttemptLimiter(IAttemptLimiterState? store = null) => _store = store ?? new InMemoryAttemptLimiterState();
-
-    /// <summary>The time source (tests move it).</summary>
-    public Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
+    public AttemptLimiter(IAttemptLimiterState? store = null, IElapsedClock? clock = null)
+    {
+        _store = store ?? new InMemoryAttemptLimiterState();
+        _clock = clock ?? new ProcessElapsedClock();
+        // A wait left over from an earlier run goes on from now, not from the next try.
+        _ = Wait;
+    }
 
     /// <summary>The wait for the <paramref name="trip"/>-th trip in a row (1-based).</summary>
     public static TimeSpan LockoutFor(int trip) => Lockouts[Math.Clamp(trip, 1, Lockouts.Count) - 1];
 
-    /// <summary>The wait still to be served, or null when a try is allowed.</summary>
+    /// <summary>The wait still to be served, or null when a try is allowed. Asking also notes how
+    /// much has been served, so that much is kept if the counter starts over.</summary>
     public TimeSpan? Wait
     {
         get
         {
             lock (_gate)
             {
-                var left = _store.Load().LockedUntilUtc - Clock();
-                if (left <= TimeSpan.Zero) return null;
-                // A clock that was set back must not turn a wait into one longer than any trip earns.
-                var longest = Lockouts[^1];
-                return left > longest ? longest : left;
+                var s = _store.Load();
+                if (s.WaitLeft <= TimeSpan.Zero) return null;
+                var now = _clock.Read();
+                var served = now.Run == s.MeasuredAt.Run ? now.Elapsed - s.MeasuredAt.Elapsed : TimeSpan.Zero;
+                var left = served > TimeSpan.Zero ? s.WaitLeft - served : s.WaitLeft;
+                if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+                _store.Save(s with { WaitLeft = left, MeasuredAt = now });
+                return left > TimeSpan.Zero ? left : null;
             }
         }
     }
@@ -125,7 +113,7 @@ public sealed class AttemptLimiter : IForgottenWithWallet
                 return false;
             }
             var trips = s.Trips + 1;
-            _store.Save(new AttemptState(0, trips, Clock() + LockoutFor(trips)));
+            _store.Save(new AttemptState(0, trips, LockoutFor(trips), _clock.Read()));
             return true;
         }
     }

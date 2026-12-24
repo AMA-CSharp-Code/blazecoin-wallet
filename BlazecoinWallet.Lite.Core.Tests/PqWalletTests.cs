@@ -412,4 +412,131 @@ public class PqWalletTests
         Assert.True(new LiteUtxo("t", 0, 1, bq).IsPostQuantum);
         Assert.False(new LiteUtxo("t", 0, 1, b).IsPostQuantum);
     }
+
+    // ── a post-quantum address whose coins could not be read (bug-bounty report 2026-12-23) ──
+
+    /// <summary>The reader's listings, failing for one address.</summary>
+    private sealed class FailingFor(AddressReader reader) : IUtxoLookup
+    {
+        public string? Address;
+        public async Task<UtxoLookup> LookUpUtxosAsync(string a, CancellationToken ct = default) =>
+            a == Address ? UtxoLookup.NotAnswered : new(true, await reader.GetUtxosAsync(a, ct));
+    }
+
+    [Fact]
+    public async Task A_post_quantum_address_that_could_not_be_read_leaves_the_read_short_not_the_wallet_empty()
+    {
+        var wallet = LiteHdWallet.Restore(TestMnemonic);
+        var reader = new AddressReader();
+        var lookup = new FailingFor(reader);
+        var svc = new LiteWalletService(new MemoryVault(), reader, new CapturingRelay(), utxoLookup: lookup) { PqActivationHeight = 100 };
+        reader.Utxos[wallet.GetReceiveAddress(0)] = [Coin('a', 0, 1_000_000)];
+        await svc.UnlockAsync();
+        Assert.True((await svc.RevealNextPqAddressAsync()).Ok);
+        reader.Utxos[svc.PqAddress!] = [Coin('b', 0, 40_000_000)];
+        using var watcher = new IncomingPaymentWatcher(svc);
+        var events = new List<IncomingPayment>();
+        watcher.PaymentReceived += events.Add;
+        await watcher.PollOnceAsync();                                   // baseline: both coins
+        Assert.Equal(41_000_000, await svc.GetSpendableAsync());
+
+        lookup.Address = svc.PqAddress;
+        var read = await svc.ReadAllUtxosAsync();
+        Assert.False(read.Complete);                                     // was: a whole read, 40,000,000 lighter
+        Assert.Equal(1_000_000, Assert.Single(read.Coins).Utxo.Amount);
+        Assert.True((await svc.GetBalanceBreakdownAsync()).Incomplete);
+        await watcher.PollOnceAsync();
+
+        lookup.Address = null;
+        await watcher.PollOnceAsync();
+
+        Assert.Empty(events);                                            // was the BQ coin, "received" again
+        Assert.True((await svc.ReadAllUtxosAsync()).Complete);
+    }
+
+    // ── "move everything" on a read that was not whole (review of 2026-12-23) ──
+
+    private static async Task<(LiteWalletService Svc, AddressReader Reader, FailingFor Lookup, CapturingRelay Relay, LiteHdWallet Wallet)> WithLegacyCoinsOnTwoAddressesAsync()
+    {
+        var wallet = LiteHdWallet.Restore(TestMnemonic);
+        var reader = new AddressReader();
+        var lookup = new FailingFor(reader);
+        var relay = new CapturingRelay();
+        var state = new InMemoryWalletStateStore();
+        await state.SetRevealedAddressCountAsync(2);
+        var svc = new LiteWalletService(new MemoryVault(), reader, relay, stateStore: state, utxoLookup: lookup) { PqActivationHeight = 100 };
+        reader.Utxos[wallet.GetReceiveAddress(0)] = [Coin('a', 0, 30_000_000)];
+        reader.Utxos[wallet.GetReceiveAddress(1)] = [Coin('b', 0, 20_000_000)];
+        await svc.UnlockAsync();
+        Assert.True(await svc.IsPqActivatedAsync());
+        return (svc, reader, lookup, relay, wallet);
+    }
+
+    [Theory]
+    [InlineData(0)]    // the address that could not be read holds the larger coin
+    [InlineData(1)]
+    public async Task Moving_everything_to_post_quantum_is_refused_while_an_address_cannot_be_read(int unreadable)
+    {
+        var (svc, _, lookup, relay, wallet) = await WithLegacyCoinsOnTwoAddressesAsync();
+        lookup.Address = wallet.GetReceiveAddress(unreadable);
+
+        var move = await svc.MoveLegacyToPostQuantumAsync();
+
+        Assert.False(move.Success);
+        Assert.Equal(LiteWalletService.CoinReadFailedMessage, move.Error);   // was: the part read was moved and the rest reported as none left
+        Assert.Empty(relay.Sent);
+
+        lookup.Address = null;
+        var whole = await svc.MoveLegacyToPostQuantumAsync();
+        Assert.True(whole.Success, whole.Error);
+        Assert.Equal((2, 50_000_000L, 0), (whole.MovedCoins, whole.MovedSatoshis, whole.RemainingLegacyCoins));
+    }
+
+    /// <summary>Lists nothing for anybody from a given call on: every read after the first few fails.</summary>
+    private sealed class FailingAfter(AddressReader reader, int calls) : IUtxoLookup
+    {
+        private int _asked;
+        public async Task<UtxoLookup> LookUpUtxosAsync(string a, CancellationToken ct = default) =>
+            Interlocked.Increment(ref _asked) > calls ? UtxoLookup.NotAnswered : new(true, await reader.GetUtxosAsync(a, ct));
+    }
+
+    private static async Task<(LiteWalletService Svc, CapturingRelay Relay)> OneLegacyCoinReadableAsync(int times)
+    {
+        var wallet = LiteHdWallet.Restore(TestMnemonic);
+        var reader = new AddressReader();
+        reader.Utxos[wallet.GetReceiveAddress(0)] = [Coin('a', 0, 30_000_000)];
+        var relay = new CapturingRelay();
+        // One address, so one lookup a read; the fork is known active from the checkpoint, with no read.
+        var svc = new LiteWalletService(new MemoryVault(), reader, relay, utxoLookup: new FailingAfter(reader, times))
+        { PqActivationHeight = 100, ShippedCheckpointHeight = 100 };
+        await svc.UnlockAsync();
+        return (svc, relay);
+    }
+
+    [Fact]
+    public async Task A_move_whose_coins_cannot_be_read_says_so_and_not_that_there_is_nothing_to_move()
+    {
+        var (svc, relay) = await OneLegacyCoinReadableAsync(times: 0);
+
+        var move = await svc.MoveLegacyToPostQuantumAsync();
+
+        Assert.False(move.Success);
+        Assert.Equal(LiteWalletService.CoinReadFailedMessage, move.Error);
+        Assert.DoesNotContain("no legacy coins", move.Error);
+        Assert.Empty(relay.Sent);
+    }
+
+    [Fact]
+    public async Task A_move_reads_the_wallet_once()
+    {
+        // Second review of 2026-12-23: it read every address twice, back to back, and needed both
+        // reads whole. Here the address answers exactly once.
+        var (svc, relay) = await OneLegacyCoinReadableAsync(times: 1);
+
+        var move = await svc.MoveLegacyToPostQuantumAsync();
+
+        Assert.True(move.Success, move.Error);                           // was refused: the second read failed
+        Assert.Equal((1, 30_000_000L), (move.MovedCoins, move.MovedSatoshis));
+        Assert.Single(relay.Sent);
+    }
 }

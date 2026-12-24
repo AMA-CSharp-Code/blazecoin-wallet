@@ -75,12 +75,15 @@ public static class LiteWalletServiceCollectionExtensions
         {
             var node = options.PersonalNode
                 ?? throw new InvalidOperationException("PersonalNode options are required when UsePersonalNode is set.");
-            services.AddSingleton<ILiteWalletData>(sp => new PersonalNodeDataService(
+            services.AddSingleton(sp => new PersonalNodeDataService(
                 // scantxoutset is a chainstate scan — give it more rope than gateway calls.
                 new HttpClient(options.InnerHandlerFactory?.Invoke() ?? new HttpClientHandler())
                 { Timeout = TimeSpan.FromSeconds(60) },
                 node,
                 sp.GetRequiredService<ILoggerFactory>().CreateLogger<PersonalNodeDataService>()));
+            services.AddSingleton<ILiteWalletData>(sp => sp.GetRequiredService<PersonalNodeDataService>());
+            services.AddSingleton<IAddressLookup>(sp => sp.GetRequiredService<PersonalNodeDataService>());
+            services.AddSingleton<IUtxoLookup>(sp => sp.GetRequiredService<PersonalNodeDataService>());
         }
         else
         {
@@ -93,7 +96,7 @@ public static class LiteWalletServiceCollectionExtensions
                 var failover = new GatewayFailoverHandler(
                     options.GatewayUrls,
                     new RequestTimeoutHandler(options.HttpTimeout, options.TraceTimeout,
-                        options.InnerHandlerFactory?.Invoke() ?? new HttpClientHandler()));
+                        new ResponseSizeLimitHandler(options.InnerHandlerFactory?.Invoke() ?? new HttpClientHandler())));
                 return new HttpClient(failover) { BaseAddress = failover.Primary, Timeout = Timeout.InfiniteTimeSpan };
             });
             services.AddSingleton(sp => new IndexerDataService(
@@ -108,6 +111,9 @@ public static class LiteWalletServiceCollectionExtensions
             services.AddSingleton<ISpendCrossCheck>(sp => sp.GetRequiredService<IndexerDataService>());
             services.AddSingleton<IAddressUsageCrossCheck>(sp => sp.GetRequiredService<IndexerDataService>());
             services.AddSingleton<IHeaderCrossCheck>(sp => sp.GetRequiredService<IndexerDataService>());
+            services.AddSingleton<IAddressLookup>(sp => sp.GetRequiredService<IndexerDataService>());
+            // The wallet's own coin read must tell a failed read from an empty one (2026-12-23).
+            services.AddSingleton<IUtxoLookup>(sp => sp.GetRequiredService<IndexerDataService>());
             // The header feed: absent for a head that opted out (see DisableHeaderChainSync).
             if (!options.DisableHeaderChainSync)
                 services.AddSingleton<IHeaderReader>(sp => sp.GetRequiredService<IndexerDataService>());
@@ -137,6 +143,8 @@ public static class LiteWalletServiceCollectionExtensions
         services.TryAddSingleton<IPinLock, InMemoryPinLock>();
         services.TryAddSingleton<IBiometricAuth, NullBiometricAuth>();
         services.AddSecretRevealGate();
+        services.AddSingleton<IWatchBalances>(sp => new WatchBalances(
+            sp.GetRequiredService<IChainReader>(), sp.GetRequiredService<IAddressLookup>()));
         // Screen-capture protection for pages that show a phrase or a key (2026-11-09). Default =
         // nothing to switch; a head whose platform can protect a window registers its own BEFORE this.
         services.TryAddSingleton<IScreenCaptureGuard, NullScreenCaptureGuard>();
@@ -177,11 +185,16 @@ public static class LiteWalletServiceCollectionExtensions
             sp.GetRequiredService<IWalletStateStore>(),
             sp.GetRequiredService<HeaderChainSync>(),
             spendCrossCheck: sp.GetService<ISpendCrossCheck>(),
-            addressUsage: sp.GetService<IAddressUsageCrossCheck>())
+            addressUsage: sp.GetService<IAddressUsageCrossCheck>(),
+            utxoLookup: sp.GetRequiredService<IUtxoLookup>())
         {
             // Once per session, look one gap past the saved address counts for coins a restore
             // was told did not exist (bug-bounty report 2026-11-06, third round).
             LookAheadOnFirstRead = true,
+            // The chain is known to reach the checkpoint this build ships, whoever the wallet reads
+            // from: above the post-quantum fork, so no source is asked whether it is active
+            // (review of 2026-12-23).
+            ShippedCheckpointHeight = HeaderChainSync.MainnetCheckpoint.Height,
         });
 
         // Foreground incoming-payment detection (the layout starts it once unlocked).
@@ -210,14 +223,18 @@ public static class LiteWalletServiceCollectionExtensions
     /// <summary>The second look before a recovery phrase is shown (2026-11-09): the wallet
     /// password where the head registered an <see cref="IWalletPassword"/>, else the PIN. The
     /// gate hands out the phrase itself, under the one guessing limit the PIN gate shares
-    /// (<see cref="AttemptLimiter"/>, audit 2026-11-09).</summary>
+    /// (<see cref="AttemptLimiter"/>, audit 2026-11-09). Changing the PIN goes past the same
+    /// second look (<see cref="PinChanger"/>, 2026-12-19).</summary>
     public static IServiceCollection AddSecretRevealGate(this IServiceCollection services)
     {
         services.TryAddSingleton<AttemptLimiter>();
-        services.TryAddSingleton<ISecretRevealGate>(sp =>
-            new SecretRevealGate(sp.GetRequiredService<IPinLock>(), sp.GetService<IWalletPassword>(),
-                () => sp.GetRequiredService<LiteWalletService>().RevealMnemonicAsync(),
+        services.TryAddSingleton<ISecondLook>(sp =>
+            new SecondLook(sp.GetRequiredService<IPinLock>(), sp.GetService<IWalletPassword>(),
                 sp.GetRequiredService<AttemptLimiter>(), sp.GetService<IWalletLocker>()));
+        services.TryAddSingleton<ISecretRevealGate>(sp =>
+            new SecretRevealGate(sp.GetRequiredService<ISecondLook>(),
+                () => sp.GetRequiredService<LiteWalletService>().RevealMnemonicAsync()));
+        services.TryAddSingleton<IPinChanger, PinChanger>();
         return services;
     }
 }

@@ -42,6 +42,8 @@ public interface IWalletManager
     Task<WalletOpResult> UnloadAsync(string name);
 
     /// <summary>Unload (if loaded) then permanently delete <paramref name="name"/>'s
-    /// directory from disk. If it was active, reassign active.</summary>
+    /// directory from disk — the one in the wallet directory of the node this window talks to,
+    /// found and checked before anything is unloaded — and drop what the app kept for the wallet
+    /// (its saved receive addresses). If it was active, reassign active.</summary>
     Task<WalletOpResult> RemoveAsync(string name);
 }

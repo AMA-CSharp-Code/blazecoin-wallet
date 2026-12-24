@@ -17,7 +17,7 @@ public class NewFeaturePageTests : LiteUiTestBase
         var cut = RenderComponent<Tools>();
 
         cut.WaitForState(() => cut.FindAll("textarea").Count > 0);
-        cut.FindAll("textarea")[0].Change("prove it"); // the sign message box
+        cut.FindAll("textarea")[0].Input("prove it"); // the sign message box (typed: the page listens to each keystroke)
         cut.FindAll("button").Single(b => b.TextContent.Contains("Sign")).Click();
 
         cut.WaitForAssertion(() => Assert.Contains("Signature", cut.Markup));

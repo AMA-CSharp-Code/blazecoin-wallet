@@ -147,7 +147,15 @@ public static class LiteTransactionBuilder
             builder.SendFees(Money.Satoshis(feeSatoshis + changeValue));
         }
 
-        var tx = builder.BuildTransaction(sign: true);
+        // NBitcoin's builder has its own word for a transaction it reckons too big to be standard: a
+        // NotEnoughFundsException, a type no caller of this method expects, so it escaped the send
+        // pipeline and the page (bug-bounty round 2026-12-23). And it reckons with compressed keys, so
+        // with an uncompressed one it built the oversize transaction and left it to Verify below. Both
+        // are refused here, in the words the post-quantum path uses.
+        Transaction tx;
+        try { tx = builder.BuildTransaction(sign: true); }
+        catch (NotEnoughFundsException ex) { throw AboveStandardSize(null, ex); }
+        if (tx.GetSerializedSize() > Pq.PqScript.MaxStandardTxBytes) throw AboveStandardSize(tx.GetSerializedSize());
         if (!builder.Verify(tx, out var errors))
             throw new InvalidOperationException("Signed transaction failed verification: " +
                 string.Join("; ", errors.Select(e => e.ToString())));
@@ -285,11 +293,16 @@ public static class LiteTransactionBuilder
             }
         }
         var size = tx.GetSerializedSize();
-        if (size > Pq.PqScript.MaxStandardTxBytes)
-            throw new InvalidOperationException($"The transaction would be {size:N0} bytes, above the {Pq.PqScript.MaxStandardTxBytes:N0}-byte standard limit — move the coins in several transactions.");
+        if (size > Pq.PqScript.MaxStandardTxBytes) throw AboveStandardSize(size);
 
         return new SignedTransaction(tx.GetHash().ToString(), tx.ToHex(), changeCreated);
     }
+
+    /// <summary>THE refusal for a transaction above the standard size, for both ways of building one.</summary>
+    /// <param name="size">Its size in bytes, where it was built far enough to be measured.</param>
+    private static InvalidOperationException AboveStandardSize(int? size, Exception? cause = null) =>
+        new($"The transaction would be {(size is int bytes ? $"{bytes:N0} bytes, " : string.Empty)}above the " +
+            $"{Pq.PqScript.MaxStandardTxBytes:N0}-byte standard limit — move the coins in several transactions.", cause);
 
     private static BitcoinPubKeyAddress ParseP2pkh(string address, Network network, string paramName)
     {

@@ -57,11 +57,15 @@ internal sealed class SpentCoinGuard
     private readonly SemaphoreSlim _oneRound = new(1, 1);
     private CancellationTokenSource _lifetime = new();
     private int _refreshing;
+    private int _era;   // moved on by ForgetProvenSpends; a spend judged in an earlier one is not recorded as proven
 
     public SpentCoinGuard(ISpendCrossCheck crossCheck, LiteTxVerifier verifier)
     {
         _crossCheck = crossCheck;
         _verifier = verifier;
+        // A proven spend is a statement about a block, like a proven coin, and goes the same way
+        // when blocks are replaced (see ForgetProvenSpends).
+        if (verifier.HeaderChain is { } chain) chain.BlocksReplaced += _ => ForgetProvenSpends();
     }
 
     /// <summary>The time source (tests move it forward).</summary>
@@ -84,7 +88,7 @@ internal sealed class SpentCoinGuard
     /// <summary>Raised (on a worker thread) when a round the caller did not wait for changed a coin's standing.</summary>
     public event Action? Changed;
 
-    public static string Key(string txId, int vout) => $"{txId}:{vout}";
+    public static string Key(string txId, int vout) => LiteOutpoint.Key(txId, vout);
 
     public SpendStanding StandingOf(string txId, int vout) =>
         _entries.TryGetValue(Key(txId, vout), out var e) ? e.Standing : SpendStanding.Unknown;
@@ -158,6 +162,25 @@ internal sealed class SpentCoinGuard
         _entries.TryRemove(key, out _);
     }
 
+    /// <summary>
+    /// Forgets every spend that was PROVEN, because blocks of the verified chain were replaced
+    /// (second review of 2026-12-23). The proof was "this spend is mined in THAT block"; if the block
+    /// was orphaned the coin may be unspent again, yet it stayed proven spent here for up to
+    /// <see cref="RecheckInterval"/>, and the words shown for it said a second gateway had proved
+    /// the spend and to switch gateway, which was then untrue. The guard is told rather than
+    /// the words softened: the proof is gone, so the coin goes back to not known — still not
+    /// counted — and is asked about afresh at the next read, where a spend that survived the
+    /// reorganisation is proven again at once. ALL proven spends go, not only those above the
+    /// replaced height: the guard is not told which block a spend was proven in, and there are
+    /// few of them. A round in flight does not put one back: it judged against the old chain.
+    /// </summary>
+    public void ForgetProvenSpends()
+    {
+        Interlocked.Increment(ref _era);
+        foreach (var (key, entry) in _entries)
+            if (entry.Standing == SpendStanding.Spent) _entries.TryRemove(new KeyValuePair<string, Entry>(key, entry));
+    }
+
     /// <summary>Forgets everything (wallet lock / reset).</summary>
     public void Clear()
     {
@@ -208,6 +231,7 @@ internal sealed class SpentCoinGuard
 
             foreach (var chunk in todo.Where(c => c.Source != null).Chunk(Math.Max(1, _crossCheck.MaxOutpointsPerCall)))
             {
+                var era = Volatile.Read(ref _era);
                 var claims = await _crossCheck.FindSpendsFromAnotherGatewayAsync(chunk, lifetime);
                 now = Clock();
                 if (claims == null)
@@ -245,7 +269,9 @@ internal sealed class SpentCoinGuard
                 foreach (var coin in chunk)
                 {
                     var key = Key(coin.TxId, coin.Vout);
-                    if (proven.Contains(key))
+                    if (proven.Contains(key) && era != Volatile.Read(ref _era))
+                        changed |= SettleUnjudgedClaim(coin, now, evidenceSeen: true);   // judged against blocks since replaced: decides nothing
+                    else if (proven.Contains(key))
                         changed |= Settle(coin, SpendStanding.Spent, now + RecheckInterval, now, evidenceSeen: true);
                     else if (failed.Contains(key))
                         changed |= SettleUnprovenClaim(coin, now);

@@ -263,8 +263,12 @@ public class HeaderChainTests
         Assert.Equal(101, sync.EffectiveConfirmations(10_000, HeaderChainFixture.TipHeight - 100));
         // An honest, smaller gateway count passes through (min).
         Assert.Equal(50, sync.EffectiveConfirmations(50, HeaderChainFixture.TipHeight - 100));
-        // A coin above the verified tip can't be capped yet — gateway value used as-is.
+        // A coin above the verified tip but under the top of the shipped anchor table is counted to
+        // that top, so the gateway's smaller figure stands.
         Assert.Equal(3, sync.EffectiveConfirmations(3, HeaderChainFixture.TipHeight + 10));
+        // Above the table too the wallet cannot count: one confirmation at most, never the gateway's
+        // figure as it is (bug-bounty report 2026-12-23; this used to return the 3).
+        Assert.Equal(1, sync.EffectiveConfirmations(3, HeaderAnchors.Mainnet.MaxHeight + 10));
     }
 
     [Fact]

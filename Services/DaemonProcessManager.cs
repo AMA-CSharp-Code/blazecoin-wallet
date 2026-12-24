@@ -1,60 +1,87 @@
 using System.Diagnostics;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using BlazecoinWallet.Core.Services;          // INodeRpc
+using BlazecoinWallet.Maui.Services.Ownership;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace BlazecoinWallet.Maui.Services;
 
-/// <summary>Default <see cref="IDaemonProcessManager"/>. "Is the daemon up?" is a raw
-/// TCP connect to the RPC port — true the moment the daemon is listening, even mid
-/// warmup (-28), which an RPC ping would report as not-ready and cause us to launch a
-/// second, colliding daemon.</summary>
+/// <summary>Default <see cref="IDaemonProcessManager"/>: starts the wallet's node and stops
+/// it again. Whether something already on the RPC port may be used, and whether the node it
+/// started is what answers there, is not decided here: that is
+/// <see cref="IDaemonOwnership"/>'s one job, and this class does what it says (bug-bounty
+/// report 2026-12-23: the check that used to sit here asked the listener what it was, sent it
+/// the RPC credential to do so, and stopped nothing when the answer was wrong).</summary>
 public sealed class DaemonProcessManager : IDaemonProcessManager
 {
     private readonly INodeRpc _node;
     private readonly IConfiguration _config;
+    private readonly IDaemonOwnership _ownership;
     private readonly ILogger<DaemonProcessManager>? _log;
-    private Process? _proc;
+    private readonly object _flightLock = new();
+    private Task? _flight;                 // the look-and-launch under way, if any
+    private Process? _proc;                // the node this window launched
+    private DaemonLaunchTicket? _launch;   // and the ticket it was launched under
 
-    public bool WeStartedIt { get; private set; }
+    // Read off the process itself, never a flag that some later look could clear (second review
+    // of 2026-12-23: a second Retry beside the first "found" the node the first had just launched
+    // and set the flag to false, so the node was left running when the wallet closed).
+    public bool WeStartedIt => _proc is { } launched && !HasExited(launched);
 
-    public DaemonProcessManager(INodeRpc node, IConfiguration config, ILogger<DaemonProcessManager>? log = null)
+    public DaemonProcessManager(INodeRpc node, IConfiguration config, IDaemonOwnership ownership, ILogger<DaemonProcessManager>? log = null)
     {
         _node = node;
         _config = config;
+        _ownership = ownership;
         _log = log;
     }
 
-    public async Task EnsureRunningAsync()
+    // One look-and-launch at a time in a window (second review of 2026-12-23). The startup
+    // screen and a page's Retry, or two Retries, can ask at the same moment; whoever asks while
+    // one is under way is given that one, not a second beside it.
+    public Task EnsureRunningAsync()
     {
-        var (host, port) = RpcEndpoint();
-
-        // Something already listening on the RPC port?
-        if (await IsListeningAsync(host, port))
+        lock (_flightLock)
         {
-            // Verify it's actually blazecoind before trusting it — a local process
-            // squatting the RPC port could otherwise be handed wallet RPC (including an
-            // unlock passphrase). Only adopt if it identifies as a Blazecoin daemon.
-            if (await LooksLikeBlazecoindAsync())
-            {
-                WeStartedIt = false;
-                _log?.LogInformation("blazecoind already running on {Host}:{Port} — adopted (won't stop on exit).", host, port);
-            }
-            else
-            {
-                _log?.LogWarning("Port {Host}:{Port} is occupied but does NOT identify as a Blazecoin daemon — not adopting; RPC will fail until it's freed.", host, port);
-            }
+            if (_flight is { IsCompleted: false } underWay) return underWay;
+            return _flight = LookAndLaunchAsync();
+        }
+    }
+
+    private async Task LookAndLaunchAsync()
+    {
+        // The node this window launched is still running (the startup screen's Retry): nothing
+        // to start; have its hold on the port looked at afresh.
+        if (_proc is { } running && _launch is { } under && !HasExited(running))
+        {
+            ReportLaunched(running, under);
             return;
         }
 
         var exe = ResolveExePath();
+        var decision = await _ownership.BeforeLaunchAsync(exe);
+        if (decision.Kind != DaemonStartKind.Launch)
+        {
+            if (decision.Kind == DaemonStartKind.Refuse) _log?.LogWarning("{Why}", decision.Why);
+            else _log?.LogInformation("{Why}", decision.Why);
+            return;
+        }
+
+        // Whatever happens below, the ticket is given up at the end: the next look must not wait
+        // on a launch that is over.
+        using var ticket = decision.Ticket ?? new DaemonLaunchTicket(null, exe, null);
+        Launch(exe, ticket);
+    }
+
+    private void Launch(string? exe, DaemonLaunchTicket ticket)
+    {
         if (exe is null)
         {
             // No bundled/configured daemon to launch (e.g. the dev box runs it from a
-            // script). Leave it; the startup screen will wait for it to appear.
+            // script, with --externaldaemon=1: the startup screen then waits for it to appear).
             _log?.LogInformation("No {Exe} configured or found beside the app — not auto-launching.", DaemonPaths.DaemonFileName);
+            _ownership.NothingLaunched(ticket);
             return;
         }
 
@@ -83,21 +110,53 @@ public sealed class DaemonProcessManager : IDaemonProcessManager
             // bundle carries the same template as Resources/blazecoin.conf.example.
             if (!OperatingSystem.IsWindows()) EnsureDefaultConf(dataDir);
 
-            _proc = Process.Start(psi);
-            WeStartedIt = _proc is not null;
-            _log?.LogInformation("Launched blazecoind ({Exe}) — pid {Pid}.", exe, _proc?.Id);
+            var started = Process.Start(psi);
+            if (started is null)
+            {
+                _ownership.NothingLaunched(ticket);
+                return;
+            }
+            _proc = started;
+            _launch = ticket;
+            _log?.LogInformation("Launched blazecoind ({Exe}) — pid {Pid}.", exe, started.Id);
+            ReportLaunched(started, ticket);
         }
         catch (Exception ex)
         {
             _log?.LogError(ex, "Failed to launch blazecoind ({Exe}).", exe);
-            WeStartedIt = false;
+            _ownership.NothingLaunched(ticket);
         }
+    }
+
+    // Hands the process this window started to the ownership part, which opens the gate once
+    // that process, and no other, is what listens on the RPC port.
+    private void ReportLaunched(Process daemon, DaemonLaunchTicket ticket)
+    {
+        DateTime? startedUtc = null;
+        try { startedUtc = daemon.StartTime.ToUniversalTime(); } catch { /* not readable: no record is written */ }
+        _ownership.Launched(ticket, daemon.Id, startedUtc, () => !HasExited(daemon));
+    }
+
+    private static bool HasExited(Process process)
+    {
+        try { return process.HasExited; }
+        catch { return true; }   // cannot tell is not "running"
     }
 
     public async Task StopIfOwnedAsync()
     {
-        if (!WeStartedIt) return;
+        if (!WeStartedIt)
+        {
+            // A node this window launched that has already exited: only its record is left to take away.
+            if (_proc is not null) _ownership.Stopped();
+            return;
+        }
+        try { await StopLaunchedAsync(); }
+        finally { if (_proc is null || HasExited(_proc)) _ownership.Stopped(); }
+    }
 
+    private async Task StopLaunchedAsync()
+    {
         // 1. Graceful via RPC — flushes LevelDB cleanly. IMPORTANT: 'stop' is REJECTED
         //    while the daemon is loading the block index (RPC error -28); it only takes
         //    once the node is warmed.
@@ -250,41 +309,5 @@ public sealed class DaemonProcessManager : IDaemonProcessManager
             if (File.Exists(candidate)) return candidate;
         }
         return null;
-    }
-
-    // Confirms the RPC-port listener is really blazecoind (not a squatter) via an
-    // authenticated getnetworkinfo before we trust/adopt it. A -28 warmup error still
-    // proves a Bitcoin-Core-family RPC server, so that counts as ours.
-    private async Task<bool> LooksLikeBlazecoindAsync()
-    {
-        try
-        {
-            var info = await _node.ExecuteNodeCommandAsync("getnetworkinfo");
-            return info.Contains("Blazecoin", StringComparison.OrdinalIgnoreCase);
-        }
-        catch (RpcException ex) when (ex.Code == -28)
-        {
-            return true;   // Core daemon mid-warmup (RPC up, returning "Loading…")
-        }
-        catch { return false; }
-    }
-
-    private (string host, int port) RpcEndpoint()
-    {
-        var url = _config["Blazecoind:RpcUrl"] ?? "http://127.0.0.1:55413";
-        try { var u = new Uri(url); return (u.Host, u.Port); }
-        catch { return ("127.0.0.1", 55413); }
-    }
-
-    private static async Task<bool> IsListeningAsync(string host, int port)
-    {
-        try
-        {
-            using var client = new TcpClient();
-            var connect = client.ConnectAsync(host, port);
-            await connect.WaitAsync(TimeSpan.FromSeconds(2));
-            return client.Connected;
-        }
-        catch { return false; }
     }
 }

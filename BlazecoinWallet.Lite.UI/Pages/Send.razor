@@ -52,13 +52,20 @@
         }
 
         <label class="lite-sub">Amount (@_sym) — spendable: @AmountText(_spendable)</label>
+        @if (_maxSend.Incomplete)
+        {
+            @* The coins of some address could not be read: the figure is what WAS read, and "send
+               everything" is not offered on it (review of 2026-12-23 — a failed read showed here as
+               a plain "spendable: 0"). *@
+            <div class="lite-sub lite-unverified lite-read-incomplete">⚠ Some of your coins could not be read just now, so this figure may be short. Send Max needs all of them: pressing it reads them again, and waits up to a minute if the gateway asks it to slow down.</div>
+        }
         <input class="lite-input" type="text" inputmode="decimal" placeholder="0.00000000"
                value="@_amountText" @oninput="OnAmountInput" disabled="@_sendMax" />
 
         <button class="lite-btn" @onclick="Review" disabled="@Stopped">Review Send</button>
         <div style="height:8px"></div>
         <button class="lite-btn @(_sendMax ? "" : "lite-btn-ghost")" title="Send your entire spendable balance"
-                @onclick="ToggleMax">@(_sendMax ? "✓ Sending Max" : "Send Max")</button>
+                @onclick="ToggleMax" disabled="@_readingAll">@(_readingAll ? "Reading your coins…" : _sendMax ? "✓ Sending Max" : "Send Max")</button>
     }
     else
     {
@@ -114,6 +121,7 @@
     private long _reviewSats;
     private bool _reviewing;
     private bool _sendMax;
+    private bool _readingAll;   // Send Max is going back for coins that could not be read
     private bool _busy;
     private string? _error;
     private string? _sentTxId;
@@ -134,16 +142,28 @@
 
     /// <summary>Toggle "send everything": fills the field with what one transaction can send
     /// (the whole spendable balance, unless the wallet holds more coins than one can carry).</summary>
-    private void ToggleMax()
+    private async Task ToggleMax()
     {
+        if (!_sendMax && _maxSend.Incomplete)
+        {
+            // Only a whole read is "everything": go back for the addresses that were missed, at the
+            // pace the gateway allows (second review of 2026-12-23).
+            if (_readingAll) return;
+            _readingAll = true;
+            try { await ReadBalanceAsync(waitForAll: true); }
+            finally { _readingAll = false; }
+            if (_maxSend.Incomplete) return;   // the line under the amount says why
+        }
         _sendMax = !_sendMax;
         _amountText = _sendMax ? AmountText(_maxSend.Sendable) : string.Empty;
     }
 
-    private async Task ReadBalanceAsync()
+    /// <summary>ONE read for both figures: what one transaction can send and what would stay add up
+    /// to what can be spent. (It was two whole reads of the wallet, one for each.)</summary>
+    private async Task ReadBalanceAsync(bool waitForAll = false)
     {
-        _spendable = await Wallet.GetSpendableAsync();
-        _maxSend = await Wallet.GetMaxSendAsync();
+        _maxSend = await Wallet.GetMaxSendAsync(waitForAll: waitForAll);
+        _spendable = _maxSend.Spendable;
     }
 
     // ── §7.1 Stopped gate ─────────────────────────────────────────────────────────────

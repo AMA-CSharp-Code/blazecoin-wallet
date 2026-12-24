@@ -14,11 +14,15 @@ namespace BlazecoinWallet.Lite;
 internal sealed record SpendableCoins(List<LiteOwnedUtxo> Spendable, long ImmatureSatoshis, long UnverifiedSatoshis,
     long UnconfirmedSatoshis, string? UnverifiedReason)
 {
-    public long Total => Spendable.Sum(u => u.Utxo.Amount);
+    public long Total => Satoshis.Sum(Spendable.Select(u => u.Utxo.Amount));
 
     /// <summary>Confirmed coins passed over ONLY because the transaction had no room left for
     /// them (<see cref="TransactionRoom"/>). They were not examined further: they wait for the next send.</summary>
     public long NoRoomSatoshis { get; init; }
+
+    /// <summary>True when the coins were picked from a read that did not reach every address
+    /// (<see cref="LiteCoinRead.Complete"/>): a shortfall is then the read's, not the wallet's.</summary>
+    public bool ReadIncomplete { get; init; }
 }
 
 /// <summary>
@@ -62,6 +66,8 @@ internal sealed class ReadPathVerification
     private readonly SpentCoinGuard? _spends;    // null when there is no verifier, or nobody else to ask
     private readonly VerifiedCoinLedger _ledger;
     private readonly HeaderChainSync? _headerSync;
+    // What the ledger was last given to remember, so a read that missed some addresses can keep theirs.
+    private volatile IReadOnlyList<(string TxId, int Vout, string Address, long Satoshis)> _remembered = [];
 
     public ReadPathVerification(LiteTxVerifier? verifier, ChainCheckQueue? checks, SpentCoinGuard? spends,
         VerifiedCoinLedger ledger, HeaderChainSync? headerSync)
@@ -71,6 +77,7 @@ internal sealed class ReadPathVerification
         _spends = verifier == null ? null : spends;
         _ledger = ledger;
         _headerSync = headerSync;
+        ProofsOfReplacedBlocks.Follow(headerSync, ledger, _checks);   // a proof goes when its block is replaced (review of 2026-12-23)
     }
 
     // ── maturity ─────────────────────────────────────────────────────────────────────────
@@ -117,17 +124,54 @@ internal sealed class ReadPathVerification
     /// The gateway's row supplied none of these — only the claim that was then checked. Before
     /// (bug-bounty report 2026-11-06, fourth round) the coinbase flag and height stayed the
     /// gateway's, so "isCoinbase: true" on an ordinary coin locked it as immature for as long
-    /// as that gateway was used.</summary>
+    /// as that gateway was used.
+    /// <para>And its confirmations: the count the wallet can stand behind for that height
+    /// (<see cref="TrustedConfirmations"/>), set HERE so that everything shown or decided of a
+    /// proven coin uses one figure (review of 2026-12-23). The row kept the gateway's count, and a
+    /// real coin one block deep listed with "confirmations: 999" was announced as
+    /// "Received … 999 conf". Where the wallet counts nothing itself — no header chain: the web
+    /// head, or the user's own node, whose count is its own — the source's figure stays, as it
+    /// does for maturity.</para></summary>
     private LiteChainUtxo WithProvenFacts(LiteOwnedUtxo u, long realSatoshis)
     {
         var utxo = u.Utxo with { Amount = realSatoshis };
-        if (!_ledger.TryGetFacts(u.Utxo.TxId, u.Utxo.OutputIndex, u.Address, out var facts)) return utxo;
-        return utxo with
-        {
-            IsCoinbase = facts.IsCoinbase,
-            BlockHeight = facts.Height > 0 ? facts.Height : utxo.BlockHeight,
-        };
+        if (_ledger.TryGetFacts(u.Utxo.TxId, u.Utxo.OutputIndex, u.Address, out var facts))
+            utxo = utxo with
+            {
+                IsCoinbase = facts.IsCoinbase,
+                BlockHeight = facts.Height > 0 ? facts.Height : utxo.BlockHeight,
+            };
+        return utxo with { Confirmations = TrustedConfirmations(utxo) };
     }
+
+    /// <summary>
+    /// One row per coin (bug-bounty report 2026-12-19). A proof says the coin is real, not how often
+    /// it exists: a gateway that listed one genuine coin a hundred times had it counted, announced and
+    /// spent a hundred times over. The owning address is part of what makes a row (<see cref="CoinKey"/>)
+    /// so that a row under the wrong address cannot push out the right one; a coin pays one
+    /// address, so only one of those can ever be proven. Of several rows the one with the most
+    /// confirmations stays: an honest gateway can list a coin as pending and as mined in the same
+    /// answer, at the moment its block arrives.
+    /// </summary>
+    internal static List<LiteOwnedUtxo> OncePerCoin(IEnumerable<LiteOwnedUtxo> listed) =>
+        listed.GroupBy(CoinKey, StringComparer.OrdinalIgnoreCase)
+              .Select(rows => rows.MaxBy(u => u.Utxo.Confirmations)!)
+              .ToList();
+
+    /// <summary>
+    /// The listed rows without those that say "not mined yet" of a transaction the wallet has PROVEN
+    /// is mined (bug-bounty report 2026-12-23). A transaction is in a block or it is not, all of its
+    /// outputs together, so such a row contradicts the proof and is nobody's coin: a gateway put a
+    /// made-up unconfirmed row of 500 BLZ beside a genuine proven coin of the same transaction — an
+    /// output the transaction does not have, a real output at a wrong value, the same output under
+    /// a second address — and it was added to the proven coin's "Received" and shown as incoming.
+    /// An honest gateway can list one output as mined and its sibling as pending for a moment as
+    /// the block arrives; the sibling is listed as mined on the next read and is proven then.
+    /// </summary>
+    /// <param name="minedTxIds">Transactions with at least one output proven on the chain.</param>
+    internal static List<LiteOwnedUtxo> WithoutPendingRowsOfMinedTransactions(
+        IEnumerable<LiteOwnedUtxo> listed, IReadOnlySet<string> minedTxIds) =>
+        listed.Where(u => u.Utxo.Confirmations > 0 || !minedTxIds.Contains(u.Utxo.TxId)).ToList();
 
     // ── listed coins ─────────────────────────────────────────────────────────────────────
 
@@ -140,11 +184,20 @@ internal sealed class ReadPathVerification
     /// has shown a spend, and a coin whose spend is proven is marked <see cref="LiteOwnedUtxo.ProvenSpent"/>.
     /// The proven set is remembered for the next session (<see cref="VerifiedCoinLedger"/>).
     /// </summary>
-    public async Task<IReadOnlyList<LiteOwnedUtxo>> MarkCoinsAsync(IReadOnlyList<LiteOwnedUtxo> owned, LiteHdWallet? wallet, CancellationToken ct)
+    /// <param name="unreadAddresses">The wallet's addresses this read could NOT reach (none: a whole
+    /// read). What is remembered of their coins is kept as it was (review of 2026-12-23): the
+    /// remembered set was rewritten from the rows of every read, so a read that missed an address
+    /// dropped that address's proofs, and the next session had to fetch and check them all again
+    /// before those coins counted.</param>
+    public async Task<IReadOnlyList<LiteOwnedUtxo>> MarkCoinsAsync(IReadOnlyList<LiteOwnedUtxo> owned, LiteHdWallet? wallet, CancellationToken ct,
+        IReadOnlyCollection<string>? unreadAddresses = null)
     {
+        owned = OncePerCoin(owned);
         if (_checks == null) return owned;                    // own node: authoritative
 
-        foreach (var coin in await _ledger.LoadAsync(wallet))
+        var fromEarlier = await _ledger.LoadAsync(wallet);
+        if (fromEarlier.Count > 0) _remembered = fromEarlier.Select(c => (c.TxId, c.Vout, c.Address, c.Satoshis)).ToList();
+        foreach (var coin in fromEarlier)
             _checks.Seed($"c:{coin.TxId}:{coin.Vout}:{coin.Address}", coin.Satoshis);
         await _checks.EnsureAsync(
             owned.Where(u => u.Utxo.Confirmations > 0).Select(CoinItem).ToList(),
@@ -154,6 +207,12 @@ internal sealed class ReadPathVerification
             await _spends.EnsureAsync(
                 owned.Where(u => u.Utxo.Confirmations > 0 && _checks.TryGetVerified(CoinKey(u), out _)).Select(Outpoint).ToList(),
                 InlineSpendBudget, ct);
+
+        // Once an output of a transaction is proven mined, a row calling that transaction
+        // unconfirmed is not a coin (bug-bounty report 2026-12-23).
+        owned = WithoutPendingRowsOfMinedTransactions(owned, owned
+            .Where(u => u.Utxo.Confirmations > 0 && _checks.TryGetVerified(CoinKey(u), out _))
+            .Select(u => u.Utxo.TxId).ToHashSet(StringComparer.OrdinalIgnoreCase));
 
         var marked = owned.Select(u =>
         {
@@ -169,7 +228,13 @@ internal sealed class ReadPathVerification
                 _ => proven with { Verified = false },   // still being asked about
             };
         }).ToList();
-        await _ledger.SaveAsync(wallet, marked.Where(u => u.Verified).Select(u => (u.Utxo.TxId, u.Utxo.OutputIndex, u.Address, u.Utxo.Amount)));
+        // Remembered: the proven coins this read listed, and — for the addresses it did not reach —
+        // what was remembered already. A read forgets only what it read and did not find.
+        var proven = marked.Where(u => u.Verified).Select(u => (u.Utxo.TxId, u.Utxo.OutputIndex, u.Address, u.Utxo.Amount)).ToList();
+        if (unreadAddresses is { Count: > 0 })
+            proven.AddRange(_remembered.Where(c => unreadAddresses.Contains(c.Address)));
+        _remembered = proven;
+        await _ledger.SaveAsync(wallet, proven);
         return marked;
     }
 
@@ -226,7 +291,7 @@ internal sealed class ReadPathVerification
     public async Task<SpendableCoins> ProveSpendableAsync(IEnumerable<LiteOwnedUtxo> listed, long? needSatoshis,
         int maxCoins, CancellationToken ct, TransactionRoom? room = null)
     {
-        var queue = listed.OrderByDescending(u => u.Utxo.Amount).ToList();
+        var queue = OncePerCoin(listed).OrderByDescending(u => u.Utxo.Amount).ToList();
         var picked = new List<LiteOwnedUtxo>();
         var noRoom = new List<LiteOwnedUtxo>();
         long gathered = 0, immature = 0, unverified = 0, unconfirmed = 0;
@@ -255,11 +320,11 @@ internal sealed class ReadPathVerification
                    !(needSatoshis is long stillNeeded && gathered + roundSatoshis >= stillNeeded))
             {
                 var coin = queue[next++];
-                if (TrustedConfirmations(coin.Utxo) <= 0) { unconfirmed += coin.Utxo.Amount; continue; }   // nothing to prove until it is mined
+                if (TrustedConfirmations(coin.Utxo) <= 0) { unconfirmed = Satoshis.Add(unconfirmed, coin.Utxo.Amount); continue; }   // nothing to prove until it is mined
                 if (!room.HasRoomFor(coin.Address, roundBytes)) { noRoom.Add(coin); continue; }   // no room in this transaction
                 round.Add(coin);
-                roundSatoshis += coin.Utxo.Amount;
-                roundBytes += TransactionRoom.InputBytes(coin.Address);
+                roundSatoshis = Satoshis.Add(roundSatoshis, coin.Utxo.Amount);
+                roundBytes += room.InputBytesHere(coin.Address);   // the room's own figure: an imported key's inputs may be larger
             }
 
             // 1. Proven to exist, with what the chain says of it.
@@ -268,7 +333,7 @@ internal sealed class ReadPathVerification
             {
                 if (_checks == null || coin.Verified) { proven.Add((coin, false)); continue; }
                 var outcome = await _checks.CheckNowAsync(CoinItem(coin), ct);
-                if (!outcome.Ok) { unverified += coin.Utxo.Amount; reason = outcome.Error; continue; }
+                if (!outcome.Ok) { unverified = Satoshis.Add(unverified, coin.Utxo.Amount); reason = outcome.Error; continue; }
                 proven.Add((coin with { Utxo = WithProvenFacts(coin, outcome.Value) }, _spends != null));
             }
 
@@ -281,18 +346,18 @@ internal sealed class ReadPathVerification
                 var standing = askedAfresh ? _spends!.StandingOf(coin.Utxo.TxId, coin.Utxo.OutputIndex) : SpendStanding.Clear;
                 if (standing != SpendStanding.Clear)
                 {
-                    unverified += coin.Utxo.Amount;
+                    unverified = Satoshis.Add(unverified, coin.Utxo.Amount);
                     reason = standing == SpendStanding.Spent ? SpentElsewhereMessage : SpendUnsettledMessage;
                     continue;
                 }
                 // 3. Mature, by what the coin has been proven to be.
-                if (!IsMature(coin.Utxo)) { immature += coin.Utxo.Amount; continue; }
+                if (!IsMature(coin.Utxo)) { immature = Satoshis.Add(immature, coin.Utxo.Amount); continue; }
                 picked.Add(coin with { Verified = true });
-                gathered += coin.Utxo.Amount;
+                gathered = Satoshis.Add(gathered, coin.Utxo.Amount);
                 room.Take(coin.Address);
             }
         }
-        return new SpendableCoins(picked, immature, unverified, unconfirmed, reason) { NoRoomSatoshis = noRoom.Sum(c => c.Utxo.Amount) };
+        return new SpendableCoins(picked, immature, unverified, unconfirmed, reason) { NoRoomSatoshis = Satoshis.Sum(noRoom.Select(c => c.Utxo.Amount)) };
     }
 
     /// <summary>Forgets what was proven and remembered (wallet reset).</summary>
@@ -301,5 +366,6 @@ internal sealed class ReadPathVerification
         _checks?.Clear();
         _spends?.Clear();
         _ledger.Clear();
+        _remembered = [];
     }
 }

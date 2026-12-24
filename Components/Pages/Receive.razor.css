@@ -113,6 +113,43 @@ h1 {
     text-align: left;
 }
 
+/* Whose addresses the page shows — said before anything that can be copied. */
+.receive-wallet {
+    color: #fff;
+    text-align: left;
+    margin: 0 0 0.9rem;
+}
+.receive-wallet strong {
+    color: #06d6a0;
+}
+
+/* Saved rows no wallet owns: a count, and on request their labels with shortened addresses. */
+.receive-unclaimed,
+.receive-unconfirmed {
+    text-align: left;
+}
+/* The notice is Bootstrap's light warning box: its buttons and table lines take the box's own
+   dark text colour (they were white, close to unreadable; second Mac run of 2026-12-23). */
+.receive-unclaimed .btn {
+    color: inherit;
+    border: 1px solid currentColor;
+    margin-right: 0.5rem;
+}
+.unclaimed-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    margin-top: 0.75rem;
+}
+.unclaimed-table th,
+.unclaimed-table td {
+    padding: 0.3rem 0.6rem;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.15);
+}
+.unclaimed-table .mono {
+    font-family: Consolas, "Courier New", monospace;
+}
+
 .gen-row {
     display: flex;
     gap: 0.5rem;

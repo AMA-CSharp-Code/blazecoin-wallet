@@ -52,7 +52,7 @@
 
     @if (_connError != null)
     {
-        <DaemonError Message="@_connError" OnRetry="RetryConnAsync" />
+        <DaemonError Message="@_connError" OnRetry="RetryConnAsync" OnAskAgain="AskAgainAsync" />
     }
     else
     {

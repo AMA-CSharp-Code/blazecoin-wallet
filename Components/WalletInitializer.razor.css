@@ -10,6 +10,12 @@
     z-index: 9999;
 }
 
+/* The refusal panel stands alone on the backdrop (no shield card: its fixed shape would
+   clip a message this long). */
+.refusal-panel {
+    width: min(620px, 92%);
+}
+
 .wallet-initializer-card {
     max-width: 480px;
     width: 90%;

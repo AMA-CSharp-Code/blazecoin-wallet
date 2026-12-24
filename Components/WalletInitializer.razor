@@ -6,6 +6,18 @@
 {
     @ChildContent
 }
+else if (_state == InitState.Refused && _refusal is not null)
+{
+    @* Something answers on the node's port that the wallet did not start (or the wallet's own
+       node is gone). Nothing has been sent to it and nothing of the wallet is on screen: no
+       page, so no passphrase box (bug-bounty report 2026-12-23). *@
+    <div class="wallet-initializer">
+        <div class="refusal-panel">
+            <DaemonError Title="@_refusal.Title" Message="@_refusal.Message" Detail="@_refusal.Hint"
+                         OnRetry="RecheckAsync" Busy="_rechecking" />
+        </div>
+    </div>
+}
 else
 {
     <div class="wallet-initializer">
@@ -67,9 +79,11 @@ else
 @code {
     [Parameter] public RenderFragment? ChildContent { get; set; }
 
-    private enum InitState { Connecting, WaitingForIndex, LoadingWallet, NoWalletOnDisk, Ready, Error }
+    private enum InitState { Connecting, WaitingForIndex, LoadingWallet, NoWalletOnDisk, Ready, Error, Refused }
 
     private InitState _state = InitState.Connecting;
+    private BlazecoinWallet.Maui.Services.Ownership.DaemonRefusal? _refusal;
+    private bool _rechecking;
     private string _statusMessage = "Connecting to Blazecoin daemon…";
     private string? _subMessage;
     private string? _elapsed;
@@ -83,10 +97,10 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        // Launch the local daemon if one isn't already listening (no-op if it was
-        // started externally — e.g. kept up for mining — or no blazecoind.exe is
-        // bundled). Runs before the readiness loop so warmup overlaps app startup.
-        try { await DaemonMgr.EnsureRunningAsync(); } catch { /* fall through to the wait below */ }
+        // Launch the local daemon if nothing is on its port. Runs before the readiness
+        // loop so warmup overlaps app startup. If this throws, nothing has been established
+        // about the port and the first request below is refused, not sent.
+        try { await DaemonMgr.EnsureRunningAsync(); } catch { /* fall through to the loop below */ }
         await InitializeAsync();
     }
 
@@ -157,6 +171,17 @@ else
                 StateHasChanged();
                 return;
             }
+            catch (BlazecoinWallet.Maui.Services.Ownership.DaemonNotOursException ex)
+            {
+                // Must come before the "still starting" arms below (the exception is a
+                // transport failure by type, so they would take it and wait). What answers on
+                // the port is not the wallet's node: the request was stopped before anything
+                // was sent. Say so, and go no further.
+                _state = InitState.Refused;
+                _refusal = ex.Refusal;
+                StateHasChanged();
+                return;
+            }
             catch (Exception ex) when (IsStillStarting(ex) && sw.Elapsed < StartupWaitCeiling)
             {
                 // Daemon is up but not ready yet: RPC_IN_WARMUP (-28, loading
@@ -166,8 +191,13 @@ else
                 // wait — this is the expected ~15-20 min first-launch path.
                 sawWarmup = true;
                 _state = InitState.WaitingForIndex;
-                _statusMessage = "Loading block index…";
-                _subMessage = "The daemon is starting. First launch on the full chain can take 15–20 minutes.";
+                // Waiting for the node ANOTHER window started is said as that: it may be the node
+                // of a window just closed, shutting down, and "loading block index" would not be
+                // true of it (second review of 2026-12-23). That wait ends by itself after a few
+                // minutes, in a refusal with a Retry.
+                var siblingNode = (ex as BlazecoinWallet.Maui.Services.Ownership.DaemonNotReadyException)?.Waiting;
+                _statusMessage = siblingNode is null ? "Loading block index…" : "Waiting for the wallet's node…";
+                _subMessage = siblingNode ?? "The daemon is starting. First launch on the full chain can take 15–20 minutes.";
                 _elapsed = $"Elapsed: {Elapsed(sw)}";
                 StateHasChanged();
                 await Task.Delay(PollDelay);
@@ -276,6 +306,18 @@ else
 
     private async Task RetryAsync()
     {
+        await InitializeAsync();
+    }
+
+    // Retry on the refusal screen: have the port looked at afresh (the other program may be
+    // gone, in which case the wallet's own node is started now), then the normal startup.
+    private async Task RecheckAsync()
+    {
+        if (_rechecking) return;
+        _rechecking = true;
+        StateHasChanged();
+        try { await DaemonMgr.EnsureRunningAsync(); } catch { /* the loop below refuses again */ }
+        _rechecking = false;
         await InitializeAsync();
     }
 }

@@ -94,4 +94,25 @@ public class VerifiedCoinLedgerTests
         Assert.False(ledger.TryGetFacts(TxA, 0, "BAddress", out _));
         Assert.Equal(2000, VerifiedCoinLedger.MaxPersisted);
     }
+
+    [Fact]
+    public async Task With_no_header_chain_to_rest_on_the_stored_set_is_as_it_always_was()
+    {
+        // The web wallet's shape, and a chain with no header feed: nothing there places a block, so
+        // there is no anchor to write and none to ask for (review of 2026-12-23: only a wallet that
+        // verifies headers binds its remembered coins to a block).
+        var store = new InMemoryWalletStateStore();
+        var ledger = new VerifiedCoinLedger(store);
+        ledger.RestOn(new BlazecoinWallet.Lite.Data.HeaderChainSync(headers: null));
+        ledger.Note(TxA, 0, "BAddress", new CoinFacts(IsCoinbase: true, Height: 4_300_000));
+        ledger.Note(TxB, 1, "BOther", new CoinFacts(IsCoinbase: false, Height: 0));
+
+        await ledger.SaveAsync(Wallet, [(TxB, 1, "BOther", 7), (TxA, 0, "BAddress", 9)]);
+
+        Assert.True(SealedValue.TryOpen(Key, await store.GetVerifiedCoinsAsync(), out var text));
+        Assert.Equal($"{TxA}:0:BAddress:9:1:4300000;{TxB}:1:BOther:7:0:0", text);
+        var again = new VerifiedCoinLedger(store);
+        again.RestOn(new BlazecoinWallet.Lite.Data.HeaderChainSync(headers: null));
+        Assert.Equal(2, (await again.LoadAsync(Wallet)).Count);
+    }
 }

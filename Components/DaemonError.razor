@@ -1,16 +1,25 @@
 @* Shared "daemon unreachable" panel. Daemon-dependent pages render this (in place
    of their live content) when the RPC connection check fails, so the user always
    gets the same clear offline state + a Retry — instead of blank data, a silent
-   failure, or being able to trigger actions (send, export) that can't work. *@
+   failure, or being able to trigger actions (send, export) that can't work.
+   While it is on screen it also asks again by itself every few seconds, through OnAskAgain when
+   a page gives one (second Mac run of 2026-12-23): a node that was only starting is then picked
+   up without a second click. What a quiet ask may do is the page's business; the pages' own
+   (DaemonAwareComponent.AskAgainAsync) only ever asks, and starts nothing. *@
+@implements IDisposable
 <div class="card daemon-error-card">
     <div class="status-header"><span>@Title</span></div>
     <div class="card-body daemon-error-body">
         <div class="daemon-error-icon">⚠️</div>
         <p class="daemon-error-msg">@Message</p>
+        @if (!string.IsNullOrEmpty(Detail))
+        {
+            <p class="daemon-error-detail">@Detail</p>
+        }
         @if (OnRetry.HasDelegate)
         {
-            <button class="btn btn-primary daemon-error-retry" @onclick="OnRetry" disabled="@Busy">
-                @(Busy ? "Retrying…" : "Retry")
+            <button class="btn btn-primary daemon-error-retry" @onclick="RetryAsync" disabled="@(Busy || _retrying)">
+                @(Busy || _retrying ? "Retrying…" : "Retry")
             </button>
         }
     </div>
@@ -23,9 +32,62 @@
     /// <summary>The error message to show (typically from CheckConnectionAsync()).</summary>
     [Parameter] public string? Message { get; set; }
 
+    /// <summary>An optional second paragraph, shown quieter under the message (e.g. what a
+    /// person who knows what they are doing can do instead).</summary>
+    [Parameter] public string? Detail { get; set; }
+
     /// <summary>Invoked when the user clicks Retry. Omit to hide the button.</summary>
     [Parameter] public EventCallback OnRetry { get; set; }
 
     /// <summary>Disables the Retry button and shows "Retrying…" while a retry runs.</summary>
     [Parameter] public bool Busy { get; set; }
+
+    // The panel keeps its own count of a retry under way, so every page gets a button that shows
+    // busy and cannot be pressed twice without having to pass Busy (second review of 2026-12-23:
+    // none did, and a second click ran a second look beside the first).
+    private bool _retrying;
+
+    /// <summary>Invoked every <see cref="AskAgainEvery"/> while the panel is on screen and no
+    /// Retry is running. Omit for a panel that waits for the user (the startup refusal).</summary>
+    [Parameter] public EventCallback OnAskAgain { get; set; }
+
+    /// <summary>How often <see cref="OnAskAgain"/> is invoked.</summary>
+    [Parameter] public TimeSpan AskAgainEvery { get; set; } = TimeSpan.FromSeconds(3);
+
+    // A Retry and a quiet ask never run side by side: the click waits for an ask under way,
+    // and an ask is skipped while a Retry runs (the Retry is asking already).
+    private readonly SemaphoreSlim _oneAtATime = new(1, 1);
+    private readonly CancellationTokenSource _offScreen = new();
+
+    protected override void OnInitialized()
+    {
+        if (OnAskAgain.HasDelegate) _ = AskAgainWhileShownAsync();
+    }
+
+    private async Task RetryAsync()
+    {
+        if (_retrying) return;
+        _retrying = true;
+        await _oneAtATime.WaitAsync();
+        try { await OnRetry.InvokeAsync(); }
+        finally { _oneAtATime.Release(); _retrying = false; }
+    }
+
+    private async Task AskAgainWhileShownAsync()
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(AskAgainEvery);
+            while (await timer.WaitForNextTickAsync(_offScreen.Token))
+            {
+                if (!_oneAtATime.Wait(0)) continue;
+                try { await InvokeAsync(() => OnAskAgain.InvokeAsync()); }
+                catch { /* nobody is waiting for this ask: the next one asks again */ }
+                finally { _oneAtATime.Release(); }
+            }
+        }
+        catch (OperationCanceledException) { /* the panel has left the screen */ }
+    }
+
+    public void Dispose() => _offScreen.Cancel();
 }

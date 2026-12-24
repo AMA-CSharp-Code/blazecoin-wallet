@@ -50,6 +50,12 @@ public sealed class HeaderAnchors
         return Convert.ToHexString(_hashes, (int)(height / Interval) * 32, 32).ToLowerInvariant();
     }
 
+    /// <summary>True when <paramref name="height"/> is an anchored height and <paramref name="hash"/>
+    /// is not the anchored block: a chain with that block there is not the chain this table was
+    /// taken from (bug-bounty report 2026-12-23: nothing on the forward path asked).</summary>
+    public bool Contradicts(long height, string hash) =>
+        HashAt(height) is { } anchored && !string.Equals(anchored, hash, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>The lowest anchored height ≥ <paramref name="height"/>, or null past <see cref="MaxHeight"/>.</summary>
     public long? NextAtOrAbove(long height)
     {

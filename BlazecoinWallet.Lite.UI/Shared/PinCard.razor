@@ -1,52 +1,92 @@
 @inject IPinLock Pin
-@inject AttemptLimiter Attempts
+@inject IPinChanger Changer
 
 @* The app-lock PIN card, extracted from Settings (audit round-3 F3) so the Settings page
-   stops being a god-page — each self-contained card owns its own state as a component. *@
+   stops being a god-page — each self-contained card owns its own state as a component.
+   The rule for who may change the PIN is not here: it is PinChanger's (bug-bounty report
+   2026-12-19, when this card changed and removed it without asking for anything). *@
 <div class="lite-card">
     <h2>Security</h2>
     <p class="lite-sub">An app-lock PIN asks for a code each time the wallet opens. This is an
         extra gate — your keys are always protected by the device keystore regardless.</p>
-    @if (Pin.IsSet && !_changing)
+    @if (Pin.IsSet && _doing == Doing.Nothing)
     {
         <p class="lite-sub">🔒 A PIN is set.</p>
-        <button class="lite-btn lite-btn-ghost" @onclick="() => _changing = true">Change PIN</button>
+        <button class="lite-btn lite-btn-ghost" @onclick="() => OpenAsync(Doing.Change)">Change PIN</button>
         <div style="height:8px"></div>
-        <button class="lite-btn lite-btn-ghost" @onclick="ClearPin">Remove PIN</button>
+        <button class="lite-btn lite-btn-ghost" @onclick="() => OpenAsync(Doing.Remove)">Remove PIN</button>
     }
     else
     {
-        <input class="lite-input" type="password" inputmode="numeric" placeholder="New PIN (4+ digits)" @bind="_newPin" />
-        <input class="lite-input" type="password" inputmode="numeric" placeholder="Confirm PIN" @bind="_confirmPin" />
-        <button class="lite-btn" @onclick="SetPin">Set PIN</button>
-        @if (_changing) { <div style="height:8px"></div><button class="lite-btn lite-btn-ghost" @onclick="() => _changing = false">Cancel</button> }
+        @if (_challenge != RevealChallenge.None)
+        {
+            <input class="lite-input lite-pin-current" type="password" autocomplete="off"
+                   inputmode="@(_challenge == RevealChallenge.Pin ? "numeric" : "text")"
+                   placeholder="@(_challenge == RevealChallenge.Password ? "Wallet password" : "Current PIN")" @bind="_answer" />
+        }
+        @if (_doing == Doing.Remove)
+        {
+            <button class="lite-btn" @onclick="RemoveAsync" disabled="@_busy">Remove PIN</button>
+        }
+        else
+        {
+            <input class="lite-input" type="password" inputmode="numeric" placeholder="New PIN (4+ digits)" @bind="_newPin" />
+            <input class="lite-input" type="password" inputmode="numeric" placeholder="Confirm PIN" @bind="_confirmPin" />
+            <button class="lite-btn" @onclick="SetAsync" disabled="@_busy">Set PIN</button>
+        }
+        @if (_doing != Doing.Nothing) { <div style="height:8px"></div><button class="lite-btn lite-btn-ghost" @onclick="CloseAsync">Cancel</button> }
     }
     @if (_message != null) { <div class="@(_ok ? "lite-success" : "lite-error")">@_message</div> }
 </div>
 
 @code {
-    private bool _changing;
+    private enum Doing { Nothing, Change, Remove }
+
+    private Doing _doing;
+    private RevealChallenge _challenge;
+    private string _answer = string.Empty;
     private string _newPin = string.Empty;
     private string _confirmPin = string.Empty;
     private string? _message;
     private bool _ok;
+    private bool _busy;
 
-    private void SetPin()
+    protected override async Task OnInitializedAsync() => _challenge = await Changer.ChallengeAsync();
+
+    private async Task OpenAsync(Doing what)
     {
         _message = null;
-        if (_newPin.Length < 4) { _ok = false; _message = "Use at least 4 digits."; return; }
-        if (_newPin != _confirmPin) { _ok = false; _message = "The PINs don't match."; return; }
-        Pin.Set(_newPin);
-        Attempts.Reset();   // a new PIN starts with a clean guessing count (the count is stored now)
-        _newPin = _confirmPin = string.Empty;
-        _changing = false;
-        _ok = true; _message = "PIN set — it'll be asked for on next launch.";
+        await CloseAsync();
+        _doing = what;
     }
 
-    private void ClearPin()
+    private async Task CloseAsync()
     {
-        Pin.Clear();
-        Attempts.Reset();
-        _ok = true; _message = "PIN removed.";
+        _answer = _newPin = _confirmPin = string.Empty;
+        _doing = Doing.Nothing;
+        _challenge = await Changer.ChallengeAsync();
+    }
+
+    private Task SetAsync()
+    {
+        if (_newPin != _confirmPin) { _ok = false; _message = "The PINs don't match."; return Task.CompletedTask; }
+        return DoAsync(() => Changer.SetAsync(_answer, _newPin), "PIN set — it'll be asked for on next launch.");
+    }
+
+    private Task RemoveAsync() => DoAsync(() => Changer.RemoveAsync(_answer), "PIN removed.");
+
+    private async Task DoAsync(Func<Task<SecondLookResult>> change, string done)
+    {
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            var result = await change();
+            _ok = result.Passed;
+            _message = result.Passed ? done : result.Error;
+            _answer = string.Empty;
+            if (result.Passed || result.WalletLocked) await CloseAsync();
+        }
+        finally { _busy = false; }
     }
 }

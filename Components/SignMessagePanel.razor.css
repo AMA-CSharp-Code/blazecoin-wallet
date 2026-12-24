@@ -70,6 +70,19 @@
     max-width: 100%;
 }
 
+/* The address and the message a signature is for, as they were signed: line breaks and spaces kept. */
+.sm-signed {
+    max-width: 640px;
+    box-sizing: border-box;
+    padding: 0.5rem 0.7rem;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(0, 0, 0, 0.9);
+    color: #fff;
+    font-size: 0.85rem;
+    white-space: pre-wrap;
+    margin-bottom: 0.5rem;
+}
+
 .sm-unlock {
     border: 1px dashed #ff4d4d;
     padding: 0.75rem;

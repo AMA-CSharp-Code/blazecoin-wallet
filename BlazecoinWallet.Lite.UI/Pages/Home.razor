@@ -49,6 +49,14 @@ else
                either: it means the gateway in use is wrong, so say that and say what to do. *@
             <div class="lite-sub lite-unverified lite-spent-elsewhere">⚠ @AmountText(gone.ProvenSpent) @_sym is listed by your gateway but was already spent — a second gateway proved it. Not counted. Consider switching gateway in Settings.</div>
         }
+        @if (_breakdown is { Incomplete: true })
+        {
+            @* The coins of some address could not be read (the gateway did not answer, or not with
+               a listing). The figure above is what WAS read: say so, where a failed read used to
+               show as a short balance, or 0, with nothing to tell it from the truth
+               (bug-bounty report 2026-12-23). *@
+            <div class="lite-sub lite-unverified lite-read-incomplete">⚠ Some of your coins could not be read just now, so this balance may be short. It is read again shortly.</div>
+        }
         @if (_breakdown is { } bd && _summary != null)
         {
             // The summary is the gateway's figure; unverified and proven-spent coins are part of it, not of "leaving".
@@ -57,7 +65,8 @@ else
             {
                 <div class="lite-sub">@AmountText(bd.ImmatureCoinbase) @_sym maturing — freshly mined coins wait 30 blocks.</div>
             }
-            @if (inFlight > 0)
+            @* Not when the coin read was short: the gap is then the coins that could not be read. *@
+            @if (inFlight > 0 && !bd.Incomplete)
             {
                 <div class="lite-sub">@AmountText(inFlight) @_sym leaving in an unconfirmed send — settles when it's mined.</div>
             }
@@ -228,7 +237,9 @@ else
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
             while (await timer.WaitForNextTickAsync(_pageGone.Token))
             {
-                if (!_ready) continue;
+                // Not while a move is reading the wallet for the user: the refresh would spend the
+                // same read allowance at the gateway (second review of 2026-12-23).
+                if (!_ready || _moving) continue;
                 await InvokeAsync(async () => { await RefreshAsync(); StateHasChanged(); });
             }
         }

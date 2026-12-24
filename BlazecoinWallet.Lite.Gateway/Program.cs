@@ -78,6 +78,15 @@ builder.Services.AddHostedService<PublicPeerObserver>();
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    // Say WHEN to come back (review of 2026-12-23). A wallet of many addresses meets the read
+    // limit on an ordinary read; told only "429" it could do no better than try again blind, and
+    // each blind try used the same window. With the seconds left in the window it waits once.
+    options.OnRejected = (context, _) =>
+    {
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            context.HttpContext.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return ValueTask.CompletedTask;
+    };
     options.AddPolicy("tx-broadcast", ctx => FixedWindow(ctx, "b:", PerMinute(ctx, "Broadcast:PerMinute", 6)));
     options.AddPolicy("reads", ctx => FixedWindow(ctx, "r:", PerMinute(ctx, "Reads:PerMinute", 240)));
     // Ancestry traces are the most expensive read on the box (a walk = many daemon RPCs),

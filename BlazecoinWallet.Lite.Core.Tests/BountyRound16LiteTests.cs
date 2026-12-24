@@ -87,8 +87,8 @@ public class BountyRound16LiteTests
     [Fact]
     public void Each_wait_earned_in_a_row_is_longer_than_the_last_up_to_an_hour()
     {
-        var now = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
-        var limiter = new AttemptLimiter { Clock = () => now };
+        var time = new FakeElapsedClock();
+        var limiter = new AttemptLimiter(clock: time);
 
         var waits = new List<TimeSpan>();
         for (var trip = 0; trip < 7; trip++)
@@ -96,7 +96,7 @@ public class BountyRound16LiteTests
             MissUntilTripped(limiter);
             var wait = limiter.Wait!.Value;
             waits.Add(wait);
-            now += wait;                         // serve it exactly
+            time.Pass(wait);                         // serve it exactly
             Assert.Null(limiter.Wait);
         }
 
@@ -118,31 +118,31 @@ public class BountyRound16LiteTests
     [Fact]
     public void The_count_and_the_wait_survive_a_restart_where_the_head_stores_them()
     {
-        var now = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
+        var time = new FakeElapsedClock();
         var stored = new InMemoryAttemptLimiterState();            // stands for the head's durable store
 
-        var before = new AttemptLimiter(stored) { Clock = () => now };
+        var before = new AttemptLimiter(stored, time);
         for (var i = 0; i < 4; i++) before.Miss();                 // four misses, then the app is closed
 
-        var after = new AttemptLimiter(stored) { Clock = () => now };
+        var after = new AttemptLimiter(stored, time);
         Assert.True(after.Miss());                                 // the fifth trips: the four were remembered
         Assert.Equal(AttemptLimiter.Lockout, after.Wait);
 
-        var again = new AttemptLimiter(stored) { Clock = () => now };
+        var again = new AttemptLimiter(stored, time);
         Assert.NotNull(again.Wait);                                // and a restart does not end the wait
 
-        now += AttemptLimiter.Lockout;
+        time.Pass(AttemptLimiter.Lockout);
         MissUntilTripped(again);
-        Assert.Equal(TimeSpan.FromMinutes(1), new AttemptLimiter(stored) { Clock = () => now }.Wait);   // nor the growth
+        Assert.Equal(TimeSpan.FromMinutes(1), new AttemptLimiter(stored, time).Wait);   // nor the growth
     }
 
     [Fact]
     public void A_right_answer_starts_the_count_and_the_growth_over()
     {
-        var now = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
-        var limiter = new AttemptLimiter { Clock = () => now };
-        MissUntilTripped(limiter); now += limiter.Wait!.Value;
-        MissUntilTripped(limiter); now += limiter.Wait!.Value;     // the second wait was a minute
+        var time = new FakeElapsedClock();
+        var limiter = new AttemptLimiter(clock: time);
+        MissUntilTripped(limiter); time.Pass(limiter.Wait!.Value);
+        MissUntilTripped(limiter); time.Pass(limiter.Wait!.Value);     // the second wait was a minute
 
         limiter.Reset();
 
@@ -152,28 +152,16 @@ public class BountyRound16LiteTests
     }
 
     [Fact]
-    public void A_clock_set_back_cannot_stretch_a_wait_past_the_longest_one()
-    {
-        var now = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
-        var limiter = new AttemptLimiter { Clock = () => now };
-        MissUntilTripped(limiter);
-
-        now -= TimeSpan.FromDays(30);
-
-        Assert.Equal(TimeSpan.FromHours(1), limiter.Wait);
-    }
-
-    [Fact]
     public void Later_trips_say_how_long_they_last()
     {
-        var now = new DateTime(2026, 11, 18, 12, 0, 0, DateTimeKind.Utc);
-        var limiter = new AttemptLimiter { Clock = () => now };
+        var time = new FakeElapsedClock();
+        var limiter = new AttemptLimiter(clock: time);
         var said = new List<string>();
         for (var trip = 0; trip < 5; trip++)
         {
             MissUntilTripped(limiter);
             said.Add(limiter.TripMessage);
-            now += limiter.Wait!.Value;
+            time.Pass(limiter.Wait!.Value);
         }
 
         Assert.Equal(new[]

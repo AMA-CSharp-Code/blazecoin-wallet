@@ -271,7 +271,7 @@ public sealed class RegtestNode : IAsyncDisposable
 
     public async Task<JsonNode?> RpcAsync(string method, params object[] parameters)
     {
-        var body = new JsonObject { ["jsonrpc"] = "1.0", ["id"] = 1, ["method"] = method, ["params"] = new JsonArray(parameters.Select(p => JsonValue.Create(p)).ToArray<JsonNode?>()) };
+        var body = new JsonObject { ["jsonrpc"] = "1.0", ["id"] = 1, ["method"] = method, ["params"] = new JsonArray(parameters.Select(p => p is string[] list ? new JsonArray(list.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()) : (JsonNode?)JsonValue.Create(p)).ToArray()) };
         using var request = new HttpRequestMessage(HttpMethod.Post, _wallet == JsonRpcConnection.OnlyWallet ? Url : Url + "/wallet/swap") { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json") };
         request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(File.ReadAllText(CookieFile).Trim())));
         using var response = await _http.SendAsync(request);
@@ -424,6 +424,66 @@ public class RegtestSwapTests
     // ---- the two scenarios, for any pair of chains ----
 
     /// <summary>Alice gives on <paramref name="give"/> and gets on <paramref name="get"/>; Bob the reverse.</summary>
+    /// <summary>
+    /// Audit 2026-12-17, on real nodes. The side that claims first does not use the tool for its claim: it puts
+    /// one more push in front of the claim's own and has the transaction mined. A block takes it (in P2SH a
+    /// clean stack is a relay rule only). The other side must still read the secret from that claim and take
+    /// its coins; before the fix it parked, and the first side could have gone on to take its refund as well.
+    /// </summary>
+    [BlazecoinRegtestFact]
+    public async Task A_claim_mined_with_an_extra_push_in_front_still_gives_the_other_side_the_secret()
+    {
+        await using var a = await RegtestNode.StartBlazecoinAsync();
+        await using var b = await RegtestNode.StartBlazecoinAsync();
+        using var folders = new TempFolders();
+        var chains = Chains(a.Access(Blz), b.Access(Blz2));
+        var (aliceJournal, bobJournal) = (new FileSwapJournal(folders.Alice), new FileSwapJournal(folders.Bob));
+        var (alice, bob) = (new SwapEngine(aliceJournal, chains, new LocalKeySigner(), Policy), new SwapEngine(bobJournal, chains, new LocalKeySigner(), Policy));
+        var (aliceTalks, bobTalks) = (new SwapNegotiator(aliceJournal, chains, new LocalKeySigner()), new SwapNegotiator(bobJournal, chains, new LocalKeySigner()));
+
+        var proposal = await aliceTalks.ProposeAsync("BLZ", GiveSat, "BLZ2", GetSat);
+        aliceTalks.Deliver(await bobTalks.AcceptAsync(proposal));
+        var id = proposal.SwapId;
+
+        // Both sides use the tool until Bob's contract is on its chain and Alice has been told where.
+        for (var round = 0; round < 30 && !(bobJournal.Load(id)!.Record.Step == SwapStep.Funded && aliceJournal.Load(id)!.Record.Theirs.HasOutpoint); round++)
+        {
+            await alice.AdvanceAsync(id);
+            if (aliceTalks.OurContractNotice(id) is { } fromAlice && !bobJournal.Load(id)!.Record.Theirs.HasOutpoint) bobTalks.Deliver(fromAlice);
+            await bob.AdvanceAsync(id);
+            if (bobTalks.OurContractNotice(id) is { } fromBob && !aliceJournal.Load(id)!.Record.Theirs.HasOutpoint) aliceTalks.Deliver(fromBob);
+            await a.MineAsync();
+            await b.MineAsync();
+        }
+        var aliceEntry = aliceJournal.Load(id)!;
+        Assert.Equal(SwapStep.Funded, bobJournal.Load(id)!.Record.Step);
+        Assert.Equal(SwapStep.Funded, aliceEntry.Record.Step);       // she has not claimed through the tool
+        Assert.True(aliceEntry.Record.Theirs.HasOutpoint);
+        await b.MineAsync(2);
+
+        // From here Alice's tool is never run again. Her claim of Bob's contract, as the tool would sign it,
+        // with one push put in front. The signature does not cover the input's script, so it still holds.
+        var claim = new SwapTransactions(new LocalKeySigner()).Claim(aliceEntry.Record, aliceEntry.Secrets, GetSat, Blz2.SpendFeeSatoshis, aliceEntry.Secrets.SecretHex!);
+        claim.Inputs[0].ScriptSig = new Script(Op.GetPushOp(new byte[] { 0x42 }).ToBytes().Concat(claim.Inputs[0].ScriptSig.ToBytes()).ToArray());
+        Assert.Equal(6, claim.Inputs[0].ScriptSig.ToOps().Count());
+        var mined = await b.RpcAsync("generateblock", (string)(await b.RpcAsync("getnewaddress"))!, new[] { claim.ToHex() });
+        var block = await b.RpcAsync("getblock", (string)mined!["hash"]!);
+        Assert.Contains(claim.GetHash().ToString(), block!["tx"]!.AsArray().Select(t => (string?)t).ToList());   // a block took it
+
+        // Bob's tool, alone: it reads the secret from that claim and claims Alice's contract.
+        for (var round = 0; round < 20 && bobJournal.Load(id)!.Record.IsOpen; round++)
+        {
+            await bob.AdvanceAsync(id);
+            await a.MineAsync();
+            await b.MineAsync();
+        }
+        var bobRecord = bobJournal.Load(id)!.Record;
+        Assert.True(bobRecord is { Step: SwapStep.Completed, Outcome: SwapOutcome.Claimed }, $"Bob: {bobRecord.Step} {bobRecord.Outcome} {bobRecord.LastNote} {bobRecord.ParkedReason}");
+        Assert.Null(bobRecord.ParkedReason);
+        Assert.Equal(aliceEntry.Secrets.SecretHex, bobRecord.RevealedSecretHex);
+        await AssertPaidAsync(a, bobRecord.Theirs.SpendTxId!, GiveSat - Blz.SpendFeeSatoshis, bobRecord.Theirs.PayoutScriptHex!);
+    }
+
     internal static async Task SwapAndAssertBothClaimedAsync(RegtestNode give, ChainProfile giveProfile, RegtestNode get, ChainProfile getProfile,
         long giveSat = GiveSat, long getSat = GetSat)
     {

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
 using BlazecoinWallet.Maui.Services;             // app platform impl: WalletContext
+using BlazecoinWallet.Maui.Services.Ownership;   // whose node answers on the RPC port
 using BlazecoinWallet.Maui.Services.Storage;     // app platform impl: JsKeyValueStore
 using BlazecoinWallet.Core.Services;             // Core: IWalletContext, RPC slices, sync state
 using BlazecoinWallet.Core.Services.Mining;
@@ -65,6 +66,11 @@ public static class MauiProgram
 		Set("rpcpass", "Blazecoind:RpcPassword");
 		Set("datadir", "Blazecoind:DataDir");
 		Set("exepath", "Blazecoind:ExePath");
+		// --externaldaemon=1: "I run my own blazecoind outside this wallet and vouch for
+		// whatever is listening on the RPC address." OFF unless given. Without it the wallet
+		// talks only to a node it started (or a sibling window started) and sends nothing to
+		// anything else found on the port (bug-bounty report 2026-12-23).
+		Set("externaldaemon", DaemonOwnership.ExternalDaemonKey);
 	}
 
 	public static MauiApp CreateMauiApp()
@@ -230,7 +236,7 @@ public static class MauiProgram
 		}
 
 		// Per-instance daemon overrides (--profile/--rpcurl/--rpcuser/--rpcpass/
-		// --datadir/--exepath) applied after the embedded appsettings defaults, so
+		// --datadir/--exepath/--externaldaemon) applied after the embedded appsettings defaults, so
 		// multiple wallet windows can each target + manage a different daemon.
 		ApplyProfileArgs(builder.Configuration);
 
@@ -247,18 +253,12 @@ public static class MauiProgram
 		// (audit 2026-11-09 — they read the active wallet themselves, with no look at the notice).
 		builder.Services.AddSingleton<IWalletBinding, WalletBinding>();
 		// Named HttpClient for the daemon, built by IHttpClientFactory (SOLID
-		// audit #6) instead of `new HttpClient()` inside the RPC service. Timeout
-		// is infinite per-client — the service caps each call with a per-request
-		// CancellationToken (30s default, longer for migrate/rescan). Auth is applied
-		// PER-REQUEST by RpcAuthHandler from RpcCredentials — explicit rpcuser/rpcpassword
-		// if configured, otherwise Core's auto-generated datadir .cookie. No shared
-		// password is baked into the client, and a daemon cookie rotation is picked up.
-		builder.Services.AddSingleton<RpcCredentials>();
-		builder.Services.AddTransient<RpcAuthHandler>();
-		builder.Services.AddHttpClient("blazecoind", c =>
-		{
-			c.Timeout = Timeout.InfiniteTimeSpan;
-		}).AddHttpMessageHandler<RpcAuthHandler>();
+		// audit #6) instead of `new HttpClient()` inside the RPC service, together with
+		// everything between it and the wire: RpcCredentials, RpcAuthHandler, and the gate
+		// that lets a request out only once what answers on the RPC port is the wallet's own
+		// node (DaemonAccess.AddDaemonAccess — one call, so the client cannot be built
+		// without its gate).
+		builder.Services.AddDaemonAccess();
 		// Plain client for the public block explorer (Provenance → "Ask the explorer",
 		// 2026-10-30). No auth, a short timeout: one GET per wallet address.
 		builder.Services.AddHttpClient(Core.Services.Provenance.Explorer.ExplorerVintageClient.HttpClientName, c =>
@@ -306,14 +306,25 @@ public static class MauiProgram
 		// One shared chain/sync poller so the footer and the dashboard
 		// Blockchain card always show the same numbers (single sample).
 		builder.Services.AddSingleton<ISyncStateService, SyncStateService>();
-		// Owns the local blazecoind process: launches it on startup if not already
-		// running, and gracefully stops it on app close (only if we started it).
+		// Owns the local blazecoind process: launches it on startup if nothing is on its
+		// port, and gracefully stops it on app close (only if we started it).
 		builder.Services.AddSingleton<IDaemonProcessManager, DaemonProcessManager>();
 		builder.Services.AddSingleton<IMiningService, MiningService>();
 
+		// Where THIS window's node keeps its wallets: under the data folder the window was started
+		// for (--datadir, else the platform default), cross-checked with the node's own word. Remove
+		// used to look under the default data folder whatever the window had been told, and so could
+		// delete a same-named wallet of another node (triage of bug-bounty round 23, 2026-12-23).
+		builder.Services.AddSingleton<Core.Services.Wallets.INodeLogPathRpc>(sp => sp.GetRequiredService<BlazecoindRpcService>());
+		builder.Services.AddSingleton<Core.Services.Wallets.IWalletDirectory, Core.Services.Wallets.DaemonWalletDirectory>();
+		builder.Services.AddSingleton<Core.Services.Wallets.IWalletFolders, Core.Services.Wallets.WalletFolders>();
+
 		// Wallet lifecycle (load/unload/remove + on-disk delete) extracted from
-		// Dashboard.razor. Stateless apart from the singletons it composes.
-		builder.Services.AddSingleton<IWalletManager, WalletManager>();
+		// Dashboard.razor. Stateless apart from what it composes. Transient since 2026-12-23: on
+		// Remove it also drops the removed wallet's saved receive addresses, which live in the
+		// WebView's localStorage (IRemovedWalletCleanup, registered with the receive list below) —
+		// a store that needs the scoped IJSRuntime, so nothing holding it can be a root singleton.
+		builder.Services.AddTransient<IWalletManager, WalletManager>();
 
 		// Auto-payout engine extracted from Send.razor. Transient so each visit to
 		// the Send page gets a fresh instance that starts STOPPED and reloads its
@@ -337,6 +348,19 @@ public static class MauiProgram
 		// Send/Receive/AddressBook/Transactions. Transient like the kv store it wraps
 		// (its JS-backed store needs the scoped IJSRuntime, so it can't be a root singleton).
 		builder.Services.AddTransient<IAddressBookStore, AddressBookStore>();
+
+		// The saved receive addresses, kept PER WALLET (bug-bounty report 2026-12-23: one list
+		// belonged to no wallet, and the Receive page went on offering the previous wallet's addresses
+		// after a switch). The page reaches the list only through IReceiveAddressBook, which hands a
+		// wallet the rows that wallet's own daemon confirms; rows no wallet owns are seen and cleared
+		// through IUnclaimedReceiveAddresses; a removed wallet's rows go with it (IRemovedWalletCleanup,
+		// called by WalletManager). Transient like the kv store they wrap. The daemon calls are the
+		// IReceiveListRpc slice of the one RPC service: each names its wallet.
+		builder.Services.AddSingleton<Core.Services.Receive.IReceiveListRpc>(sp => sp.GetRequiredService<BlazecoindRpcService>());
+		builder.Services.AddTransient<Core.Services.Receive.IReceiveAddressStore, Core.Services.Receive.ReceiveAddressStore>();
+		builder.Services.AddTransient<Core.Services.Receive.IReceiveAddressBook, Core.Services.Receive.ReceiveAddressBook>();
+		builder.Services.AddTransient<Core.Services.Receive.IUnclaimedReceiveAddresses, Core.Services.Receive.UnclaimedReceiveAddresses>();
+		builder.Services.AddTransient<Core.Services.Wallets.IRemovedWalletCleanup, Core.Services.Receive.RemovedWalletReceiveAddresses>();
 
 		// Transaction export (CSV/JSON/XLSX/PDF) extracted from Transactions.razor
 		// (SOLID audit #7). Stateless — operates on the ExportTable it's handed.

@@ -14,6 +14,13 @@ public sealed record IncomingPayment(string TxId, string Address, long AmountSat
 /// confirmations used to raise a confident "Received"). Until then it is neither announced nor
 /// remembered, so it is announced the moment it verifies, and never if it never does. An
 /// unconfirmed coin cannot be proven and is still announced — as unconfirmed.
+/// What a poll's rows amount to is <see cref="PaymentSightings"/>'s rule, and what has been seen
+/// of the unlocked wallet is a <see cref="WatchSession"/>: a memory that only grows — so no coin
+/// is announced twice, whatever the polls in between listed — with a baseline taken address by
+/// address, so that a read which did not reach every address (<see cref="LiteCoinRead.Complete"/>)
+/// is never taken for an empty wallet. Before (bug-bounty report 2026-12-23) one failed or empty
+/// poll made the next announce every old coin again as received. This class keeps the timer,
+/// lets nothing end its loop, and starts afresh whenever the wallet is locked or changed.
 /// Depends only on the narrow <see cref="IWalletUtxoSource"/> slice (audit F2).
 /// Polling is the honest v1 on a 30-second chain; the public SignalR hub planned for the
 /// VPS appliance can replace the timer later without touching subscribers.
@@ -29,11 +36,17 @@ public sealed class IncomingPaymentWatcher : IDisposable
     private readonly TimeSpan _interval;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
-    private HashSet<string>? _knownOutpoints;
+    private WatchSession? _session;   // what has been seen of the wallet now unlocked; null until it is first read
+
+    /// <summary>The clock the poll timer runs on; a test hands in one it turns by hand.</summary>
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
+
+    /// <summary>The most coins one session remembers (<see cref="SeenOutpoints.Capacity"/>).</summary>
+    internal int MaxRemembered { get; init; } = SeenOutpoints.DefaultCapacity;
 
     /// <summary>Raised on a worker thread for each newly seen incoming transaction
-    /// (one event per txid; several outputs in one tx are summed). A throwing subscriber
-    /// never kills the poll loop.</summary>
+    /// (one event per txid and poll; several proven outputs in one tx are summed). A throwing
+    /// subscriber never kills the poll loop.</summary>
     public event Action<IncomingPayment>? PaymentReceived;
 
     public IncomingPaymentWatcher(IWalletUtxoSource wallet, TimeSpan? interval = null)
@@ -44,15 +57,15 @@ public sealed class IncomingPaymentWatcher : IDisposable
 
     public bool IsRunning => _cts != null;
 
-    /// <summary>Starts polling (idempotent). The first poll only records the baseline —
-    /// pre-existing coins never fire an event.</summary>
+    /// <summary>Starts polling (idempotent). The first read of each address only records the
+    /// baseline — pre-existing coins never fire an event.</summary>
     public void Start()
     {
         lock (_gate)
         {
             if (_cts != null) return;
             _cts = new CancellationTokenSource();
-            _ = LoopAsync(_cts.Token);
+            _ = LoopAsync(_cts);
         }
     }
 
@@ -63,74 +76,76 @@ public sealed class IncomingPaymentWatcher : IDisposable
             _cts?.Cancel();
             _cts?.Dispose();
             _cts = null;
-            _knownOutpoints = null;
+            _session = null;
         }
     }
 
-    private async Task LoopAsync(CancellationToken ct)
+    private async Task LoopAsync(CancellationTokenSource run)
     {
+        var ct = run.Token;
         try
         {
-            using var timer = new PeriodicTimer(_interval);
-            await PollOnceAsync(ct); // establish the baseline immediately
-            while (await timer.WaitForNextTickAsync(ct))
-                await PollOnceAsync(ct);
+            using var timer = new PeriodicTimer(_interval, Time);
+            do await PollOnceAsync(ct); // the first establishes the baseline immediately
+            while (await timer.WaitForNextTickAsync(ct));
         }
         catch (OperationCanceledException) { /* Stop() */ }
-        catch { /* audit C2: nothing may kill the fire-and-forget loop silently mid-flight;
-                   PollOnce already contains per-cycle failures, this is the last net */ }
+        catch { /* audit C2: the last net — PollOnce contains every cycle's failure itself */ }
+        finally
+        {
+            // However the loop ended, a watcher whose loop is gone is not running, and says so:
+            // it used to go on reporting IsRunning, so Start() did nothing for the rest of the
+            // session (review of 2026-12-23).
+            lock (_gate)
+            {
+                if (ReferenceEquals(_cts, run)) { _cts = null; _session = null; run.Dispose(); }
+            }
+        }
     }
 
-    /// <summary>One poll cycle — internal so tests can drive it deterministically.</summary>
+    /// <summary>
+    /// One poll cycle — internal so tests can drive it deterministically. NOTHING gets out of it:
+    /// a read that throws, rows nobody foresaw, a subscriber that fails — each costs this one
+    /// cycle and the next tick tries again. Before (review of 2026-12-23) only the read was
+    /// guarded: two rows whose amounts overflowed when added threw from the middle of the cycle,
+    /// out of the loop, and the watcher was dead until the app restarted.
+    /// </summary>
     internal async Task PollOnceAsync(CancellationToken ct = default)
     {
-        if (!_wallet.IsUnlocked) return;
+        try { await PollAsync(ct); }
+        catch { /* one missed cycle, never the end of the loop */ }
+    }
 
-        IReadOnlyList<LiteOwnedUtxo> utxos;
-        try { utxos = await _wallet.GetAllUtxosAsync(ct); }
-        catch { return; } // a flaky poll must never kill the loop; next tick retries
+    private async Task PollAsync(CancellationToken ct)
+    {
+        // What has been seen belongs to ONE unlocked wallet (review of 2026-12-23: it outlived
+        // "Forget wallet", so a wallet restored afterwards was held against the last one's coins).
+        var walletSession = _wallet.WalletSession;
+        if (!_wallet.IsUnlocked) { lock (_gate) _session = null; return; }
+        // The wallet is reading for something the user is waiting on: this poll would spend the
+        // same read allowance at the gateway, and nothing is lost by its waiting for the next tick.
+        if (_wallet.ReadingForUser) return;
 
-        // Swap under the gate (audit C4) so a concurrent Stop/Start can't interleave a
-        // stale baseline with a fresh one.
-        HashSet<string>? baseline;
-        HashSet<string> current;
-        lock (_gate)
-        {
-            baseline = _knownOutpoints;
-            // A transaction with a confirmed coin still unproven waits as a whole (one event per
-            // txid) — unless it was already known: the first sight records everything, so coins
-            // that were simply there at start-up never announce themselves when they verify.
-            var waiting = baseline == null
-                ? []
-                : utxos.Where(u => u.Utxo.Confirmations > 0 && !u.Verified
-                                   && !baseline.Contains(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex)))
-                       .Select(u => u.Utxo.TxId)
-                       .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            current = new HashSet<string>(
-                utxos.Where(u => !waiting.Contains(u.Utxo.TxId) || baseline!.Contains(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex)))
-                     .Select(u => OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex)),
-                StringComparer.OrdinalIgnoreCase);
-            _knownOutpoints = current;
-        }
-        if (baseline == null) return; // first sight — never notify for what was already there
+        var read = await _wallet.ReadAllUtxosAsync(ct);
 
         var sent = _wallet.SessionSentTxIds;
-        var fresh = utxos
-            .Where(u => current.Contains(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex)))
-            .Where(u => !baseline.Contains(OutpointKey(u.Utxo.TxId, u.Utxo.OutputIndex)))
-            .Where(u => !sent.Contains(u.Utxo.TxId, StringComparer.OrdinalIgnoreCase))
-            .GroupBy(u => u.Utxo.TxId, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var g in fresh)
+        IReadOnlyList<IncomingPayment> payments;
+        // Under the gate (audit C4) so a concurrent Stop/Start can't interleave a stale
+        // session's memory with a fresh one.
+        lock (_gate)
         {
-            var first = g.First();
-            var payment = new IncomingPayment(g.Key, first.Address, g.Sum(u => u.Utxo.Amount), first.Utxo.Confirmations);
+            // The wallet changed while it was being read: these rows are nobody's now.
+            if (!_wallet.IsUnlocked || _wallet.WalletSession != walletSession) { _session = null; return; }
+            if (_session?.WalletSession != walletSession) _session = new WatchSession(walletSession, MaxRemembered);
+            payments = _session.Take(read, sent);
+        }
+
+        foreach (var payment in payments)
+        {
             try { PaymentReceived?.Invoke(payment); }
             catch { /* audit C2: a broken subscriber must not stop future notifications */ }
         }
     }
-
-    private static string OutpointKey(string txId, int vout) => $"{txId}:{vout}";
 
     public void Dispose() => Stop();
 }

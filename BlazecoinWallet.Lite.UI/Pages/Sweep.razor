@@ -60,6 +60,17 @@
                     @if (!string.IsNullOrEmpty(_check.UnverifiedReason)) { <text>@_check.UnverifiedReason</text> }
                 </div>
             }
+            @if (_check.BeyondOneSweepSatoshis > 0)
+            {
+                @* Coins that simply do not fit one transaction (bug-bounty report 2026-12-23). Their own line,
+                   not the "could not be verified" one above: no check failed. But they were not looked at
+                   either, so the figure is what is LISTED, and the line says so. *@
+                <div class="lite-sub" style="margin-top:4px">
+                    + @AmountText(_check.BeyondOneSweepSatoshis) @_sym more is listed for this key and has not been checked yet.
+                    This key holds more coins than one sweep can carry — sweep these, then check the key again
+                    once the sweep has confirmed.
+                </div>
+            }
             <div class="lite-sub" style="margin-top:10px">Destination — your wallet@(Lite.BlazecoinAddress.IsPostQuantum(_destination) ? " (post-quantum address)" : "")</div>
             <div class="lite-txid">@_destination</div>
         </div>
@@ -137,7 +148,16 @@
         try
         {
             var check = await Wallet.CheckWifAsync(_wif.Trim());
-            if (check.Valid) _check = check;
+            // A good key whose coins could not be read is not a key that holds nothing: say what
+            // happened, and show no figures (review of 2026-12-23 — it read "Recoverable now 0").
+            if (check.CoinsNotRead) _error = check.Error;
+            else if (check.Valid)
+            {
+                _check = check;
+                // Asked again: for a wallet with no coin of its own, the key's coins are what shows that the
+                // fork is active, and the address shown must be the one the sweep will pay.
+                _destination = await Wallet.GetInternalDestinationAsync();
+            }
             else _error = check.Error;
         }
         finally { _busy = false; }

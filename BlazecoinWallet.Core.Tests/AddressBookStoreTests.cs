@@ -1,9 +1,10 @@
 using BlazecoinWallet.Core.Services.AddressBook;
+using BlazecoinWallet.Core.Services.Receive;
 
 namespace BlazecoinWallet.Core.Tests;
 
 /// <summary>IAddressBookStore over the in-memory store: round-trip, dedup-on-add,
-/// and that the address book and receive-address lists use separate keys.</summary>
+/// and that the address book has nothing to do with the saved receive addresses.</summary>
 public class AddressBookStoreTests
 {
     private static (AddressBookStore s, FakeKeyValueStore store) Make()
@@ -17,7 +18,6 @@ public class AddressBookStoreTests
     {
         var (s, _) = Make();
         Assert.Empty(await s.GetEntriesAsync());
-        Assert.Empty(await s.GetReceiveAddressesAsync());
     }
 
     [Fact]
@@ -47,10 +47,24 @@ public class AddressBookStoreTests
     {
         var (s, store) = Make();
         await s.SaveEntriesAsync(new[] { new AddressBookEntry { Address = "Bab" } });
-        await s.SaveReceiveAddressesAsync(new[] { new AddressBookEntry { Address = "Brecv" } });
+        await new ReceiveAddressStore(store).UpdateAsync(list =>
+        {
+            list.Add(new SavedReceiveAddress { Address = "Brecv", Wallet = "Primary" });
+            return true;
+        });
         Assert.True(store.Data.ContainsKey("blz_addressbook"));
         Assert.True(store.Data.ContainsKey("receive_addresses"));
-        Assert.Equal("Bab", (await s.GetEntriesAsync())[0].Address);
-        Assert.Equal("Brecv", (await s.GetReceiveAddressesAsync())[0].Address);
+        Assert.Equal("Bab", Assert.Single(await s.GetEntriesAsync()).Address);
+        Assert.Equal("Brecv", Assert.Single(await new ReceiveAddressStore(store).ReadAsync()).Address);
+    }
+
+    [Fact]
+    public void the_address_book_store_cannot_read_or_write_the_saved_receive_addresses()
+    {
+        // The receive list is reached through IReceiveAddressBook only, which names a wallet on
+        // every call (bug-bounty report 2026-12-23). No member of this store touches it.
+        Assert.Equal(
+            new[] { "AddEntryIfNewAsync", "GetEntriesAsync", "SaveEntriesAsync" },
+            typeof(IAddressBookStore).GetMethods().Select(m => m.Name).Order());
     }
 }

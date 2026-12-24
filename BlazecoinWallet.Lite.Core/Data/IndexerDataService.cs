@@ -12,7 +12,7 @@ namespace BlazecoinWallet.Lite.Data;
 /// never-throw contract (null/empty + a log line) so the UI degrades instead of crashing;
 /// Broadcast returns a typed failure because the user must SEE why a send didn't go out.
 /// </summary>
-public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeaderCrossCheck, IAncestryReader, IAddressUsageCrossCheck, ISpendCrossCheck
+public sealed class IndexerDataService : ILiteWalletData, IAddressLookup, IUtxoLookup, IHeaderReader, IHeaderCrossCheck, IAncestryReader, IAddressUsageCrossCheck, ISpendCrossCheck
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -31,20 +31,26 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
     /// <summary>The Indexer serves the full derived address ledger.</summary>
     public bool SupportsHistory => true;
 
-    public async Task<LiteAddressSummary?> GetAddressAsync(string address, CancellationToken ct = default)
+    public async Task<LiteAddressSummary?> GetAddressAsync(string address, CancellationToken ct = default) =>
+        (await LookUpAddressAsync(address, ct)).Summary;
+
+    public async Task<AddressLookup> LookUpAddressAsync(string address, CancellationToken ct = default)
     {
         try
         {
             var res = await _http.GetAsync($"indexer/api/address/{Uri.EscapeDataString(address)}", ct);
-            if (res.StatusCode == HttpStatusCode.NotFound) return null; // never seen on-chain
+            if (res.StatusCode == HttpStatusCode.NotFound) return new(true, null); // never seen on-chain
             res.EnsureSuccessStatusCode();
             var dto = await res.Content.ReadFromJsonAsync<AddressJson>(Json, ct);
-            return dto == null ? null : new LiteAddressSummary(dto.Balance, dto.TotalReceived, dto.TotalSent, dto.TxCount);
+            // A balance no address can have is not an answer about the address (review of 2026-12-23).
+            if (dto != null && !(Satoshis.IsAmount(dto.Balance) && dto.TotalReceived >= 0 && dto.TotalSent >= 0 && dto.TxCount >= 0))
+                throw new InvalidDataException("The summary has a figure no address can have.");
+            return dto == null ? default : new(true, new LiteAddressSummary(dto.Balance, dto.TotalReceived, dto.TotalSent, dto.TxCount));
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Address summary fetch failed");
-            return null;
+            return default;   // not answered
         }
     }
 
@@ -105,26 +111,71 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
         }
     }
 
-    public async Task<IReadOnlyList<LiteChainUtxo>> GetUtxosAsync(string address, CancellationToken ct = default)
+    /// <summary>More coins than a listing of <see cref="ResponseSizeLimitHandler.LongListMaxBytes"/>
+    /// can honestly hold.</summary>
+    internal const int MaxCoinsPerAddress = 200_000;
+
+    public async Task<IReadOnlyList<LiteChainUtxo>> GetUtxosAsync(string address, CancellationToken ct = default) =>
+        (await LookUpUtxosAsync(address, ct)).Coins;
+
+    /// <summary>
+    /// The address's coins as this gateway lists them, or <see cref="UtxoLookup.NotAnswered"/> when
+    /// no listing was had: nobody reachable, an error status (404 apart), or a body that is not a
+    /// listing or stops part-way (<see cref="IUtxoLookup"/>; bug-bounty report 2026-12-23). Never throws.
+    /// <para>A row that cannot be true (<see cref="IsPossible"/>) makes the WHOLE answer no listing
+    /// (review of 2026-12-23): a gateway that sends an impossible row is not answering, and the rows
+    /// beside it are no better founded. The rows used to be passed on as they came, and two amounts of
+    /// 9,223,372,036,854,775,807 overflowed the first total they met.</para>
+    /// </summary>
+    public async Task<UtxoLookup> LookUpUtxosAsync(string address, CancellationToken ct = default)
     {
         try
         {
             // Sent as a request (not GetFromJsonAsync) so the listing can be stamped with the
             // gateway that served it: a second opinion on these coins must come from another one.
             using var request = new HttpRequestMessage(HttpMethod.Get, $"indexer/api/address/{Uri.EscapeDataString(address)}/utxos");
+            request.Options.Set(ResponseSizeLimitHandler.MaxBytes, ResponseSizeLimitHandler.LongListMaxBytes);
             using var res = await _http.SendAsync(request, ct);
+            // As for the address summary: 404 is a source's way of saying "never seen on-chain".
+            if (res.StatusCode == HttpStatusCode.NotFound) return new(true, []);
+            // "Too many requests" is no listing, and says when one may be had: the caller that is
+            // waiting on the user's behalf comes back then, and not before (second review of 2026-12-23).
+            if (res.StatusCode == HttpStatusCode.TooManyRequests)
+                return new(false, []) { SlowDown = true, RetryAfter = RetryAfterOf(res) };
             res.EnsureSuccessStatusCode();
             request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var source);
-            var utxos = await res.Content.ReadFromJsonAsync<List<UtxoJson>>(Json, ct);
-            return utxos?.Select(u => new LiteChainUtxo(u.TxId, u.OutputIndex, u.Amount, u.Confirmations, u.BlockHeight, u.IsCoinbase, u.ScriptPubKey) { Source = source })
-                        .ToList() ?? [];
+            // Row by row, so a listing made of millions of empty rows is given up on at the limit
+            // and not after all of them are in memory.
+            var coins = new List<LiteChainUtxo>();
+            await foreach (var u in res.Content.ReadFromJsonAsAsyncEnumerable<UtxoJson>(Json, ct))
+            {
+                if (string.IsNullOrEmpty(u?.TxId)) throw new InvalidDataException("The listing has a row that names no coin.");
+                if (!IsPossible(u)) throw new InvalidDataException("The listing has a row no coin can be.");
+                if (coins.Count == MaxCoinsPerAddress) throw new InvalidDataException("The listing is longer than any honest one.");
+                coins.Add(new LiteChainUtxo(u.TxId, u.OutputIndex, u.Amount, u.Confirmations, u.BlockHeight, u.IsCoinbase, u.ScriptPubKey) { Source = source });
+            }
+            return new(true, coins);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "UTXO fetch failed");
-            return [];
+            return UtxoLookup.NotAnswered;
         }
     }
+
+    /// <summary>How long a reply asks to be left alone (Retry-After, as seconds or as a date); null
+    /// when it does not say, or says something that is not a wait.</summary>
+    private static TimeSpan? RetryAfterOf(HttpResponseMessage reply)
+    {
+        var asked = reply.Headers.RetryAfter;
+        var wait = asked?.Delta ?? (asked?.Date is { } until ? until - DateTimeOffset.UtcNow : null);
+        return wait is { } w && w > TimeSpan.Zero ? w : null;
+    }
+
+    /// <summary>What every coin is: an output index and a height that are not negative, a count of
+    /// confirmations that is not negative, and an amount between nothing and all the money there is.</summary>
+    private static bool IsPossible(UtxoJson u) =>
+        u.OutputIndex >= 0 && u.Confirmations >= 0 && u.BlockHeight >= 0 && Satoshis.IsAmount(u.Amount);
 
     /// <summary>One request's worth of outputs for <c>outputs/spends</c> (the gateway's own cap).</summary>
     public int MaxOutpointsPerCall => 50;
@@ -201,8 +252,13 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
         {
             var body = await _http.GetFromJsonAsync<HistoryPageJson>(
                 $"indexer/api/address/{Uri.EscapeDataString(address)}/transactions?page={page}&pageSize={pageSize}", Json, ct);
-            return body?.Items?.Select(t => new LiteHistoryEntry(t.TxId, t.BlockHeight, t.Timestamp, t.Amount, t.Type))
+            var rows = body?.Items?.Take(pageSize).Select(t => new LiteHistoryEntry(t.TxId, t.BlockHeight, t.Timestamp, t.Amount, t.Type))
                        .ToList() ?? [];
+            // As for a coin listing: a row that moves more than all the money there is, either way,
+            // or sits at a negative height, is not history, and neither is the page it came on.
+            if (rows.Any(r => string.IsNullOrEmpty(r.TxId) || r.BlockHeight < 0 || r.Amount < -Satoshis.Most || r.Amount > Satoshis.Most))
+                throw new InvalidDataException("The history has a row that cannot be true.");
+            return rows;
         }
         catch (Exception ex)
         {
@@ -259,7 +315,7 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
             if (notFrom is { Count: > 0 })
             {
                 var steered = await AskAnotherGatewayAsync<HeadersJson>(path, notFrom, "for the headers that place a block", ct);
-                return steered.Status == SecondGateway.Answered ? new(steered.Body?.Headers ?? [], steered.AnsweredBy) : HeaderBatch.Nothing;
+                return steered.Status == SecondGateway.Answered ? new(AtMost(count, steered.Body), steered.AnsweredBy) : HeaderBatch.Nothing;
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, path);
@@ -267,7 +323,7 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
             request.Options.TryGetValue(GatewayRouting.AnsweredBy, out var source);
             if (!res.IsSuccessStatusCode) return new([], source);
             var body = await res.Content.ReadFromJsonAsync<HeadersJson>(Json, ct);
-            return new(body?.Headers ?? [], source);
+            return new(AtMost(count, body), source);
         }
         catch (Exception ex)
         {
@@ -275,6 +331,9 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
             return HeaderBatch.Nothing;
         }
     }
+
+    /// <summary>No more headers than were asked for.</summary>
+    private static List<string> AtMost(int count, HeadersJson? body) => body?.Headers?.Take(count).ToList() ?? [];
 
     /// <summary>
     /// The header at <paramref name="height"/> from a gateway other than the ones that served the
@@ -305,6 +364,7 @@ public sealed class IndexerDataService : ILiteWalletData, IHeaderReader, IHeader
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 $"indexer/api/address/{Uri.EscapeDataString(address)}/ancestry");
             request.Options.Set(RequestTimeoutHandler.Budget, RequestBudget.Trace);
+            request.Options.Set(ResponseSizeLimitHandler.MaxBytes, ResponseSizeLimitHandler.LongListMaxBytes);
             using var res = await _http.SendAsync(request, ct);
             if (res.IsSuccessStatusCode)
             {

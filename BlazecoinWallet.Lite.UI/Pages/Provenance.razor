@@ -40,6 +40,10 @@
         {
             <div class="lite-error">@_error</div>
         }
+        @if (_partOfWallet && _merged != null)
+        {
+            <div class="lite-sub lite-unverified lite-read-incomplete">⚠ Some of your coins could not be read just now, so this catalogue covers only part of your wallet. Re-trace in a minute for the rest.</div>
+        }
         @if (_emptyWallet)
         {
             <p class="lite-sub">No confirmed coins to trace yet.</p>
@@ -145,6 +149,7 @@
     private string? _progress;
     private string? _error;
     private bool _emptyWallet;
+    private bool _partOfWallet;   // some addresses could not be read: the catalogue covers the rest
     private bool _fifo = true;
     private Merged? _merged;
 
@@ -184,17 +189,28 @@
     private async Task TraceAsync()
     {
         if (_reader is null) return;
-        _busy = true; _error = null; _emptyWallet = false; _merged = null;
+        _busy = true; _error = null; _emptyWallet = false; _partOfWallet = false; _merged = null;
         _watch.Restart();
         _ticker = new System.Threading.Timer(_ => InvokeAsync(StateHasChanged), null, 1000, 1000);
         try
         {
             // One UTXO sweep tells us which addresses actually hold coins — the gateway
             // is only asked about those (its trace limit is sized for a wallet's burst).
-            var owned = await Wallet.GetAllUtxosAsync();
+            var read = await Wallet.ReadAllUtxosAsync();
+            // Coins that could not be read are not an empty wallet (review of 2026-12-23). What WAS
+            // read is still traced, under a line that says the catalogue is of part of the wallet:
+            // refusing outright left a wallet of many addresses, which a gateway seldom answers
+            // whole for, with no catalogue at all (second review).
+            _partOfWallet = !read.Complete;
+            var owned = read.Coins;
             var funded = owned.Where(o => o.Utxo.Confirmations > 0)
                               .Select(o => o.Address).Distinct().ToList();
-            if (funded.Count == 0) { _emptyWallet = true; return; }
+            if (funded.Count == 0)
+            {
+                if (_partOfWallet) _error = "Your coins could not be read just now — nothing to trace yet. Try again in a minute.";
+                else _emptyWallet = true;
+                return;
+            }
 
             var reports = new List<LiteAncestryReport>(funded.Count);
             for (var i = 0; i < funded.Count; i++)

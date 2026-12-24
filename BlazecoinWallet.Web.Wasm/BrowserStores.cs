@@ -182,45 +182,24 @@ public sealed class BrowserWatchList : IWatchList
 /// <summary>App-lock PIN — salt + PBKDF2 hash (a hash, not the PIN). On web this is an
 /// in-session gate; the at-rest security is the vault password.</summary>
 [SupportedOSPlatform("browser")]
-public sealed class BrowserPinLock : IPinLock
+public sealed class BrowserPinLock : StoredPinLock
 {
-    private const string SaltKey = "pin_salt", HashKey = "pin_hash";
-    public bool IsSet => BrowserKv.Contains(HashKey);
-    public void Set(string pin)
-    {
-        var (salt, hash) = PinHasher.Hash(pin);
-        BrowserKv.Set(SaltKey, salt);
-        BrowserKv.Set(HashKey, hash);
-    }
-    public bool Verify(string pin) =>
-        IsSet && PinHasher.Verify(pin, BrowserKv.Get(SaltKey, ""), BrowserKv.Get(HashKey, ""));
-    public void Clear()
-    {
-        BrowserKv.Remove(SaltKey);
-        BrowserKv.Remove(HashKey);
-    }
+    protected override string? Read(string key) => BrowserKv.Get(key, "");
+    protected override void Write(string key, string value) => BrowserKv.Set(key, value);
+    protected override void Remove(string key) => BrowserKv.Remove(key);
 }
 
 /// <summary>The guessing limit's count, kept across restarts (bug-bounty report 2026-11-18):
 /// closing and reopening the app must not buy fresh tries at the PIN. One string,
-/// "misses|trips|locked-until ticks"; anything unreadable is the empty state.</summary>
+/// in the form <see cref="AttemptState.ToText"/> gives it.</summary>
 [SupportedOSPlatform("browser")]
 public sealed class BrowserAttemptLimiterState : IAttemptLimiterState
 {
     private const string Key = "attempt_limiter";
 
-    public AttemptState Load()
-    {
-        var parts = BrowserKv.Get(Key, "").Split('|');
-        return parts.Length == 3 && int.TryParse(parts[0], out var misses) && int.TryParse(parts[1], out var trips)
-               && long.TryParse(parts[2], out var ticks) && misses >= 0 && trips >= 0
-               && ticks >= DateTime.MinValue.Ticks && ticks <= DateTime.MaxValue.Ticks
-            ? new AttemptState(misses, trips, new DateTime(ticks, DateTimeKind.Utc))
-            : AttemptState.None;
-    }
+    public AttemptState Load() => AttemptState.Parse(BrowserKv.Get(Key, ""), DateTime.UtcNow);
 
-    public void Save(AttemptState state) =>
-        BrowserKv.Set(Key, $"{state.Misses}|{state.Trips}|{state.LockedUntilUtc.Ticks}");
+    public void Save(AttemptState state) => BrowserKv.Set(Key, state.ToText());
 }
 
 /// <summary>Display units (display-only).</summary>

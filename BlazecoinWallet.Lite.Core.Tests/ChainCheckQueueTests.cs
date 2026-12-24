@@ -221,4 +221,49 @@ public class ChainCheckQueueTests
         Assert.Equal(11, value);
         Assert.Single(q.Verified("a"));
     }
+
+    // ── Forget (review of 2026-12-23): what a result was proven against has changed ──
+
+    [Fact]
+    public async Task Forgetting_drops_the_results_picked_out_and_every_failure_so_both_are_due_at_once()
+    {
+        var now = new DateTime(2026, 12, 23, 12, 0, 0, DateTimeKind.Utc);
+        using var q = Queue(() => now);
+        var failedRuns = 0;
+        await q.EnsureAsync([Ok("kept", 1), Ok("gone", 2), Fails("failed", () => failedRuns++)], 5, TimeSpan.FromSeconds(5));
+        Assert.Equal(ChainCheckState.Unverified, q.StateOf("failed"));
+
+        q.Forget(key => key == "gone");
+
+        Assert.True(q.TryGetVerified("kept", out _));
+        Assert.Equal(ChainCheckState.Pending, q.StateOf("gone"));
+        Assert.Equal(ChainCheckState.Pending, q.StateOf("failed"));               // its back-off was earned against the old state
+        var goneRuns = 0;
+        await q.EnsureAsync([Ok("gone", 3, () => goneRuns++), Fails("failed", () => failedRuns++)], 5, TimeSpan.FromSeconds(5));
+        Assert.Equal(1, goneRuns);
+        Assert.Equal(2, failedRuns);                                              // checked again with no time passed
+        Assert.True(q.TryGetVerified("gone", out var value));
+        Assert.Equal(3, value);
+    }
+
+    [Fact]
+    public async Task A_check_in_flight_when_results_are_forgotten_is_not_recorded_and_is_due_again()
+    {
+        using var q = Queue();
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource<ChainCheckQueue.Outcome>();
+        var item = new ChainCheckQueue.Item("a", _ => { started.SetResult(); return release.Task; });
+
+        var check = q.CheckNowAsync(item);
+        await started.Task;
+        q.Forget(_ => false);                                                     // nothing picked out: it is the moment that counts
+        release.SetResult(new ChainCheckQueue.Outcome(true, 42, null));           // "proven", against what is no longer there
+        var outcome = await check;
+
+        Assert.False(outcome.Ok);
+        Assert.Equal(ChainCheckQueue.OvertakenMessage, outcome.Error);
+        Assert.False(q.TryGetVerified("a", out _));
+        Assert.Equal(ChainCheckState.Pending, q.StateOf("a"));                    // not a failure either: no back-off
+        Assert.True((await q.CheckNowAsync(Ok("a", 7))).Ok);
+    }
 }

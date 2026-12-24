@@ -21,47 +21,50 @@ public class SecretRevealGateTests
         return p;
     }
 
+    private static SecondLook Look(IPinLock pin, IWalletPassword? password = null, AttemptLimiter? attempts = null, IWalletLocker? locker = null) =>
+        new(pin, password, attempts ?? new AttemptLimiter(), locker);
+
     [Fact]
     public async Task With_neither_a_password_nor_a_pin_there_is_nothing_to_ask()
     {
-        var gate = new SecretRevealGate(Pin(null));
+        var look = Look(Pin(null));
 
-        Assert.Equal(RevealChallenge.None, await gate.ChallengeAsync());
-        Assert.True(await gate.ConfirmAsync(null));
+        Assert.Equal(RevealChallenge.None, await look.ChallengeAsync());
+        Assert.True((await look.PassAsync(null)).Passed);
     }
 
     [Fact]
     public async Task A_pin_is_asked_for_and_only_the_right_one_passes()
     {
-        var gate = new SecretRevealGate(Pin("4821"));
+        var look = Look(Pin("4821"));
 
-        Assert.Equal(RevealChallenge.Pin, await gate.ChallengeAsync());
-        Assert.True(await gate.ConfirmAsync("4821"));
-        Assert.False(await gate.ConfirmAsync("4822"));
-        Assert.False(await gate.ConfirmAsync(""));
-        Assert.False(await gate.ConfirmAsync(null));
+        Assert.Equal(RevealChallenge.Pin, await look.ChallengeAsync());
+        Assert.True((await look.PassAsync("4821")).Passed);
+        Assert.False((await look.PassAsync("4822")).Passed);
+        Assert.False((await look.PassAsync("")).Passed);
+        Assert.False((await look.PassAsync(null)).Passed);
     }
 
     [Fact]
     public async Task A_wallet_password_is_asked_for_ahead_of_a_pin()
     {
         var password = new FakePassword("correct horse");
-        var gate = new SecretRevealGate(Pin("4821"), password);
+        var look = Look(Pin("4821"), password);
 
-        Assert.Equal(RevealChallenge.Password, await gate.ChallengeAsync());
-        Assert.True(await gate.ConfirmAsync("correct horse"));
-        Assert.False(await gate.ConfirmAsync("4821"));          // the PIN is not the password
-        Assert.False(await gate.ConfirmAsync(""));
+        Assert.Equal(RevealChallenge.Password, await look.ChallengeAsync());
+        Assert.True((await look.PassAsync("correct horse")).Passed);
+        Assert.False((await look.PassAsync("4821")).Passed);          // the PIN is not the password
+        Assert.False((await look.PassAsync("")).Passed);
         Assert.Equal(2, password.Checks);                        // an empty answer is never tried
     }
 
     [Fact]
     public async Task A_head_with_a_password_vault_but_no_password_set_falls_back_to_the_pin()
     {
-        var gate = new SecretRevealGate(Pin("4821"), new FakePassword(null));
+        var look = Look(Pin("4821"), new FakePassword(null));
 
-        Assert.Equal(RevealChallenge.Pin, await gate.ChallengeAsync());
-        Assert.True(await gate.ConfirmAsync("4821"));
+        Assert.Equal(RevealChallenge.Pin, await look.ChallengeAsync());
+        Assert.True((await look.PassAsync("4821")).Passed);
     }
 
     // ── audit 2026-11-09: the gate hands out the phrase, under the one guessing limit ──
@@ -80,7 +83,7 @@ public class SecretRevealGateTests
     [Fact]
     public async Task The_phrase_is_given_only_for_the_right_answer_and_read_only_then()
     {
-        var gate = new SecretRevealGate(Pin("4821"), phrase: ReadPhrase);
+        var gate = new SecretRevealGate(Look(Pin("4821")), ReadPhrase);
 
         var wrong = await gate.RevealAsync("0000");
         Assert.Null(wrong.Phrase);
@@ -93,7 +96,7 @@ public class SecretRevealGateTests
         Assert.Null(right.Error);
         Assert.Equal(1, _phraseReads);
 
-        var passwordGate = new SecretRevealGate(Pin(null), new FakePassword("correct horse"), ReadPhrase);
+        var passwordGate = new SecretRevealGate(Look(Pin(null), new FakePassword("correct horse")), ReadPhrase);
         Assert.Equal("That password is not right.", (await passwordGate.RevealAsync("horse")).Error);
         Assert.Equal(Phrase, (await passwordGate.RevealAsync("correct horse")).Phrase);
     }
@@ -101,17 +104,17 @@ public class SecretRevealGateTests
     [Fact]
     public async Task With_nothing_to_ask_the_phrase_is_given_at_once()
     {
-        var gate = new SecretRevealGate(Pin(null), phrase: ReadPhrase);
+        var gate = new SecretRevealGate(Look(Pin(null)), ReadPhrase);
         Assert.Equal(Phrase, (await gate.RevealAsync(null)).Phrase);
     }
 
     [Fact]
     public async Task One_wrong_answer_too_many_locks_the_wallet_and_then_no_answer_is_taken_for_thirty_seconds()
     {
-        var now = new DateTime(2026, 11, 9, 12, 0, 0, DateTimeKind.Utc);
-        var attempts = new AttemptLimiter { Clock = () => now };
+        var time = new FakeElapsedClock();
+        var attempts = new AttemptLimiter(clock: time);
         var locker = new Locker();
-        var gate = new SecretRevealGate(Pin("4821"), phrase: ReadPhrase, attempts: attempts, locker: locker);
+        var gate = new SecretRevealGate(Look(Pin("4821"), attempts: attempts, locker: locker), ReadPhrase);
 
         for (var i = 1; i < AttemptLimiter.MaxMisses; i++)
             Assert.False((await gate.RevealAsync("0000")).WalletLocked);
@@ -123,13 +126,13 @@ public class SecretRevealGateTests
         Assert.Equal(1, locker.Locks);
 
         // Not even the right answer is taken while the wait runs — and the words are not fetched.
-        now += TimeSpan.FromSeconds(10);
+        time.Pass(TimeSpan.FromSeconds(10));
         var waiting = await gate.RevealAsync("4821");
         Assert.Null(waiting.Phrase);
         Assert.Equal("Too many attempts — wait 21s.", waiting.Error);
         Assert.Equal(0, _phraseReads);
 
-        now += TimeSpan.FromSeconds(21);
+        time.Pass(TimeSpan.FromSeconds(21));
         Assert.Equal(Phrase, (await gate.RevealAsync("4821")).Phrase);
     }
 
@@ -137,7 +140,7 @@ public class SecretRevealGateTests
     public async Task Where_the_wallet_cannot_lock_the_wait_still_applies()
     {
         var attempts = new AttemptLimiter();
-        var gate = new SecretRevealGate(Pin("4821"), phrase: ReadPhrase, attempts: attempts, locker: new Locker { CanLock = false });
+        var gate = new SecretRevealGate(Look(Pin("4821"), attempts: attempts, locker: new Locker { CanLock = false }), ReadPhrase);
 
         for (var i = 0; i < AttemptLimiter.MaxMisses; i++) await gate.RevealAsync("0000");
 
@@ -151,7 +154,7 @@ public class SecretRevealGateTests
         // The layout's PIN gate records its misses on the same limiter: three guesses at the phrase
         // and two at the lock screen are five.
         var attempts = new AttemptLimiter();
-        var gate = new SecretRevealGate(Pin("4821"), phrase: ReadPhrase, attempts: attempts, locker: new Locker());
+        var gate = new SecretRevealGate(Look(Pin("4821"), attempts: attempts, locker: new Locker()), ReadPhrase);
 
         for (var i = 0; i < 3; i++) await gate.RevealAsync("0000");
         Assert.False(attempts.Miss());
@@ -161,7 +164,7 @@ public class SecretRevealGateTests
 
         // And a right answer anywhere starts the count over.
         var fresh = new AttemptLimiter();
-        var gate2 = new SecretRevealGate(Pin("4821"), phrase: ReadPhrase, attempts: fresh);
+        var gate2 = new SecretRevealGate(Look(Pin("4821"), attempts: fresh), ReadPhrase);
         for (var i = 0; i < 4; i++) await gate2.RevealAsync("0000");
         Assert.NotNull((await gate2.RevealAsync("4821")).Phrase);
         for (var i = 0; i < 4; i++) Assert.False(fresh.Miss());

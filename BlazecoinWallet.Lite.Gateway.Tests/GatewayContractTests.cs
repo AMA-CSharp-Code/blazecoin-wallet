@@ -620,4 +620,36 @@ public class BroadcastRateLimitTests
         var third = await http.PostAsync("/api/tx/broadcast", payload());
         Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, third.StatusCode);
     }
+
+    [Fact]
+    public async Task A_refused_read_says_how_many_seconds_are_left_in_its_window()
+    {
+        // Review of 2026-12-23: a wallet told only "429" can do no better than try again blind.
+        var dbPath = Path.Combine(Path.GetTempPath(), $"lite-gw-rate-{Guid.NewGuid():N}.db");
+        var rpc = new FakeDaemonRpc();
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Index:DbPath", dbPath);
+            builder.UseSetting("Reads:PerMinute", "2");
+            builder.ConfigureServices(services =>
+            {
+                var walker = services.Single(d => d.ImplementationType == typeof(ChainWalkerService));
+                services.Remove(walker);
+                var reg = services.Single(d => d.ServiceType == typeof(DaemonRpcClient));
+                services.Remove(reg);
+                services.AddSingleton<DaemonRpcClient>(rpc);
+            });
+        });
+
+        var http = factory.CreateClient();
+        const string read = "/api/address/Bf3VWe6aNDbXkQcqju3kSGCYBVymTtin29/utxos";
+        Assert.NotEqual(System.Net.HttpStatusCode.TooManyRequests, (await http.GetAsync(read)).StatusCode);
+        Assert.NotEqual(System.Net.HttpStatusCode.TooManyRequests, (await http.GetAsync(read)).StatusCode);
+        var third = await http.GetAsync(read);
+
+        Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, third.StatusCode);
+        var wait = third.Headers.RetryAfter?.Delta;
+        Assert.NotNull(wait);                                            // was no header at all
+        Assert.InRange(wait.Value, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(60));
+    }
 }

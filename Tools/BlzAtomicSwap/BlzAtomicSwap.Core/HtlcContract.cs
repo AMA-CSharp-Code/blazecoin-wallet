@@ -157,17 +157,26 @@ public static class HtlcContract
     }
 
     /// <summary>The same, from the script of the input that spends the contract's output.</summary>
-    public static byte[]? ExtractSecret(Script scriptSig, Script contract)
+    public static byte[]? ExtractSecret(Script scriptSig, Script contract) =>
+        TryParse(contract) is { } terms ? FindPreimage(scriptSig, terms.SecretHash) : null;
+
+    /// <summary>
+    /// The 32 bytes pushed anywhere in <paramref name="scriptSig"/> whose SHA-256 is <paramref name="secretHash"/>,
+    /// or null. It does not ask the script to have the shape this tool gives its own claims: a block accepts a
+    /// P2SH claim with other pushes in front of them or with the secret pushed another way, and whoever claims
+    /// first chooses the shape. The secret is public the moment such a claim is in a block, so it must be read
+    /// from it whatever its shape (audit 2026-12-17). A script that cannot be read gives null.
+    /// </summary>
+    public static byte[]? FindPreimage(Script scriptSig, byte[] secretHash)
     {
-        var terms = TryParse(contract);
-        if (terms is null) return null;
-        List<Op> ops;
-        try { ops = scriptSig.ToOps().ToList(); }
-        catch (Exception e) when (e is FormatException or EndOfStreamException) { return null; }
-        if (ops.Count != 5) return null;
-        var secret = ops[2].PushData;
-        if (secret is not { Length: SecretSize }) return null;
-        return HashSecret(secret).AsSpan().SequenceEqual(terms.SecretHash) ? secret : null;
+        try
+        {
+            foreach (var op in scriptSig.ToOps())
+                if (op.PushData is { Length: SecretSize } pushed && HashSecret(pushed).AsSpan().SequenceEqual(secretHash))
+                    return pushed;
+        }
+        catch (Exception e) when (e is FormatException or EndOfStreamException or ArgumentException or IndexOutOfRangeException) { }
+        return null;
     }
 
     private static byte[] WithHashType(byte[] derSignature) => [.. derSignature, (byte)SigHash.All];

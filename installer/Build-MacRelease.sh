@@ -87,6 +87,18 @@ ZIP="$OUT/BlazecoinWalletV2-$VER-macOS-universal.zip"
 mkdir -p "$WORK" "$OUT"
 : > "$LOG"
 log() { echo "[$(date +%T)] $*" | tee -a "$LOG"; }
+
+# The node's version line, without touching the user's wallet data. A bare "blazecoind --version"
+# reads the configuration first and so creates the default data folder and rewrites its
+# settings.json (third Mac run, 2026-12-23: every build did that to the real data folder).
+# An empty folder of our own and -nosettings leave nothing behind anywhere.
+daemon_version() {   # $1 = path to blazecoind
+  local empty; empty="$(mktemp -d "$WORK/version-check.XXXXXX")"
+  local rc=0
+  "$1" -datadir="$empty" -nosettings --version || rc=$?
+  rmdir "$empty" 2>/dev/null || echo "WARNING: blazecoind --version wrote into $empty" >&2
+  return $rc
+}
 log "Blazecoin Wallet V2 macOS release $VER — work $WORK, out $OUT"
 
 # ---------------------------------------------------------------------------------------------------------
@@ -138,8 +150,8 @@ fi
 for f in blazecoind blazecoin-cli; do
   [ -x "$DAEMON_DIR/$f" ] || { echo "$f missing or not executable in $DAEMON_DIR" >&2; exit 1; }
 done
-"$DAEMON_DIR/blazecoind" --version | head -1 | tee -a "$LOG"
-DAEMON_VER="$("$DAEMON_DIR/blazecoind" --version | head -1 | sed 's/.*version //')"
+daemon_version "$DAEMON_DIR/blazecoind" | head -1 | tee -a "$LOG"
+DAEMON_VER="$(daemon_version "$DAEMON_DIR/blazecoind" | head -1 | sed 's/.*version //')"
 
 if [ "$NODE_ONLY" != "1" ]; then   # steps 2 and 3, the wallet: skipped by --node-only (closed before step 3b)
 
@@ -324,7 +336,7 @@ package_node() {
   # lipo + strip left the binaries without a valid signature, and Apple Silicon refuses to run unsigned code.
   codesign --force --sign - "$stage/$top/blazecoind" >>"$LOG" 2>&1 || return 1
   codesign --force --sign - "$stage/$top/blazecoin-cli" >>"$LOG" 2>&1 || return 1
-  "$stage/$top/blazecoind" --version >/dev/null 2>&1 || return 1
+  daemon_version "$stage/$top/blazecoind" >/dev/null 2>&1 || return 1
   cp "$CORE/share/examples/blazecoin.conf" "$stage/$top/blazecoin.conf" 2>/dev/null || true
   cat > "$stage/$top/README.txt" <<NODE_EOF
 Blazecoin Core $NODE_VER for macOS (Apple Silicon and Intel in one file each)

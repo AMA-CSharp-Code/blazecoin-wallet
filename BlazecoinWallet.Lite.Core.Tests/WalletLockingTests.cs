@@ -75,7 +75,7 @@ public class WalletLockingTests
     }
 
     private static LiteHdWallet HeldWallet(LiteWalletService svc) =>
-        (LiteHdWallet)typeof(LiteWalletService).GetField("_wallet", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(svc)!;
+        (LiteHdWallet)typeof(LiteWalletService).GetField("_unlocked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(svc)!;
 
     [Fact]
     public async Task Lock_wipes_the_wallet_object_it_drops_so_a_reference_kept_from_before_gives_nothing()

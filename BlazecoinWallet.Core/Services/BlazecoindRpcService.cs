@@ -52,8 +52,28 @@ public class DaemonBusyException : HttpRequestException
     { }
 }
 
-public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenance.IAncestryRpc, Provenance.IVintageSendRpc, Quantum.IExposureRpc, Quantum.IAddressMintRpc, IBoundWalletRpc, Consolidation.IConsolidationRpc, Quantum.IPostQuantumWalletRpc, Send.ISendRpc, IMessageSigningRpc
+/// <summary>Thrown when a request to the node was stopped inside the app, before anything was
+/// sent, for a reason the user is to be told as it stands: <see cref="Exception.Message"/> is
+/// written for the user and is complete by itself (what happened, and what to do that works).
+/// <para>Derives from <see cref="HttpRequestException"/> so the call sites that treat a transport
+/// failure as "no answer" keep doing so. <see cref="BlazecoindRpcService.CheckConnectionAsync"/>
+/// names it, to show the message unwrapped (review of 2026-12-23: wrapped in "appears to be
+/// offline ... make sure the daemon is running on the correct port, then click Retry", a
+/// message that said "close the wallet and open it again" contradicted itself).</para></summary>
+public class RpcNotSentException : HttpRequestException
 {
+    public RpcNotSentException(string message) : base(message) { }
+}
+
+public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenance.IAncestryRpc, Provenance.IVintageSendRpc, Quantum.IExposureRpc, Quantum.IAddressMintRpc, IBoundWalletRpc, Consolidation.IConsolidationRpc, Quantum.IPostQuantumWalletRpc, Send.ISendRpc, IMessageSigningRpc, Receive.IReceiveListRpc, Wallets.INodeLogPathRpc
+{
+    /// <summary>The name of the HttpClient this service asks <see cref="IHttpClientFactory"/> for.
+    /// The app registers its client (with the handler that lets a request out only to the
+    /// wallet's own node) under this same constant: a second spelling of the name anywhere would
+    /// quietly hand this service the factory's default client, with no such handler (review of
+    /// 2026-12-23).</summary>
+    public const string HttpClientName = "blazecoind";
+
     private readonly HttpClient _httpClient;
     private readonly string _rpcUrl;
     private readonly IWalletContext _walletContext;
@@ -81,7 +101,7 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
         // infinite client-level timeout + basic-auth header. We still cap each
         // call with a per-request CancellationToken (30s default, longer for
         // migrate/rescan), so an infinite client timeout is intentional.
-        _httpClient = httpClientFactory.CreateClient("blazecoind");
+        _httpClient = httpClientFactory.CreateClient(HttpClientName);
     }
 
     /// <summary>Default 30s per-call. Migrations and rescans pass a longer
@@ -254,9 +274,17 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
     private Task<T?> CallRpcAtAsync<T>(string url, string method, params object[] parameters)
         => CallRpcAtAsync<T>(url, method, DefaultRpcTimeout, parameters);
 
-    private async Task<T?> CallRpcAtAsync<T>(string url, string method, TimeSpan timeout, params object[] parameters)
+    private Task<T?> CallRpcAtAsync<T>(string url, string method, TimeSpan timeout, params object[] parameters)
+        => CallRpcAtAsync<T>(url, method, timeout, CancellationToken.None, parameters);
+
+    /// <param name="ct">The caller's own cancellation, beside the per-call timeout. Cancelling it
+    /// ends the call with <see cref="OperationCanceledException"/>, not the
+    /// <see cref="TimeoutException"/> a call that ran out of time ends with.</param>
+    private async Task<T?> CallRpcAtAsync<T>(string url, string method, TimeSpan timeout, CancellationToken ct, object[] parameters)
     {
-        using var cts = new CancellationTokenSource(timeout);
+        ct.ThrowIfCancellationRequested();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
         try
         {
             var request = new
@@ -345,6 +373,11 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
 
                 return jsonResponse != null ? jsonResponse.Result : default;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The caller gave up; that is not a timeout and not an error to log.
+            throw new OperationCanceledException(ct);
         }
         catch (TaskCanceledException ex)
         {
@@ -1108,15 +1141,42 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
         await CallWalletRpcAsync<object>("setlabel", address, label);
     }
 
-    public async Task<List<AddressBook.AddressBookEntry>> ListLabelledAddressesAsync()
+    public Task<List<AddressBook.AddressBookEntry>> ListLabelledAddressesAsync()
+        => ListLabelledAddressesCoreAsync(
+            () => CallWalletRpcAsync<List<string>>("listlabels"),
+            label => CallWalletRpcAsync<JsonElement>("getaddressesbylabel", label));
+
+    // ---- The saved receive-address list (Receive.IReceiveListRpc) ----
+    // The same two calls against EXACTLY the wallet whose list is being filled or labelled
+    // (bug-bounty report 2026-12-23: the list followed no wallet at all, and its label edits went
+    // to whichever wallet was active). An unloaded wallet is an error, never a detour to another.
+
+    public Task<List<AddressBook.AddressBookEntry>> ListLabelledAddressesInAsync(string wallet, CancellationToken ct = default)
+        => ListLabelledAddressesCoreAsync(
+            () => CallPinnedWalletRpcAsync<List<string>>(wallet, "listlabels"),
+            label => CallPinnedWalletRpcAsync<JsonElement>(wallet, "getaddressesbylabel", label));
+
+    public async Task SetLabelInAsync(string wallet, string address, string label, CancellationToken ct = default)
+    {
+        // A write: nothing is bound while a switch the app made itself is unacknowledged, and the
+        // wallet named must still be the one on screen (IWalletBinding, as every bound write).
+        _binding.BindActiveForWrite();
+        if (!_binding.IsStillActive(wallet, out var active))
+            throw new RpcException(-4, $"The active wallet is now \"{active}\", not \"{wallet}\", so the label was not changed.");
+        await CallPinnedWalletRpcAsync<object>(wallet, "setlabel", address, label);
+    }
+
+    /// <summary>One reading of the two answers, whichever wallet URL the calls hit.</summary>
+    private static async Task<List<AddressBook.AddressBookEntry>> ListLabelledAddressesCoreAsync(
+        Func<Task<List<string>?>> listLabels, Func<string, Task<JsonElement>> addressesByLabel)
     {
         // listlabels → ["", "payout-hot-main", ...]; getaddressesbylabel <label> → { "B...": { "purpose": "receive"|"send" } }.
         // Only "receive" addresses belong on the Receive page ("send" = address-book entries for foreign addresses).
         var result = new List<AddressBook.AddressBookEntry>();
-        var labels = await CallWalletRpcAsync<List<string>>("listlabels") ?? new List<string>();
+        var labels = await listLabels() ?? new List<string>();
         foreach (var label in labels)
         {
-            var map = await CallWalletRpcAsync<JsonElement>("getaddressesbylabel", label);
+            var map = await addressesByLabel(label);
             if (map.ValueKind != JsonValueKind.Object) continue;
             foreach (var p in map.EnumerateObject())
             {
@@ -1311,6 +1371,13 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
             // look like a dropped connection.
             return "The Blazecoin daemon is busy — every RPC worker is in use, which usually means it's still catching up after a restart. It's running; this normally clears within a few minutes. Click Retry.";
         }
+        catch (RpcNotSentException ex)
+        {
+            // MUST come before the HttpRequestException arm below (it derives from it). The
+            // request was stopped inside the app and its message says why and what to do; the
+            // "offline ... correct port" wording around it would not be true (review of 2026-12-23).
+            return ex.Message;
+        }
         catch (HttpRequestException ex)
         {
             return $"The Blazecoin daemon appears to be offline. {ex.Message} Make sure the daemon is running on the correct port, then click Retry.";
@@ -1324,6 +1391,20 @@ public class BlazecoindRpcService : IBlazecoindRpcService, IConsoleRpc, Provenan
     public async Task<List<string>> ListWalletsAsync()
     {
         return await CallRpcMethodAsync<List<string>>("listwallets") ?? new List<string>();
+    }
+
+    /// <summary>Where the node writes its debug log (<c>getrpcinfo</c> → <c>logpath</c>): the one
+    /// place the node itself says which folder it is running in. Null ONLY when the node answered
+    /// and its answer names no log file. A question it did not answer (busy, starting, unreachable,
+    /// an RPC error) throws, as any other call does: this used to read as null too, and null lets
+    /// a wallet folder be deleted on the window's word alone (review of 2026-12-23).</summary>
+    public async Task<string?> GetLogPathAsync(CancellationToken ct = default)
+    {
+        // The token is passed on (second review of 2026-12-23: it was accepted and ignored).
+        var info = await CallRpcAtAsync<JsonElement>(_rpcUrl, "getrpcinfo", DefaultRpcTimeout, ct, []);
+        return info.ValueKind == JsonValueKind.Object && info.TryGetProperty("logpath", out var path) && path.ValueKind == JsonValueKind.String
+            ? path.GetString()
+            : null;
     }
 
     public async Task<List<string>> ListWalletDirAsync()

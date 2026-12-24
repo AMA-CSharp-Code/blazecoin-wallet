@@ -7,14 +7,23 @@ public sealed class WalletManager : IWalletManager
     private readonly IWalletRpc _rpc;
     private readonly IWalletContext _ctx;
     private readonly IWalletSwitchNotice? _switchNotice;
+    private readonly IWalletFolders? _folders;
+    private readonly IRemovedWalletCleanup? _cleanup;
 
     /// <param name="switchNotice">Told when unloading or removing the active wallet moves the window
     /// to another one (bug-bounty report 2026-11-20). Null only where nothing shows a notice.</param>
-    public WalletManager(IWalletRpc rpc, IWalletContext ctx, IWalletSwitchNotice? switchNotice = null)
+    /// <param name="folders">The wallet folders of the node this window talks to. Without it nothing
+    /// can be removed: there is no default place to delete from (see <see cref="RemoveAsync"/>).</param>
+    /// <param name="cleanup">What else the app keeps for a wallet, dropped once its folder is gone
+    /// (the saved receive addresses). Null where nothing is kept.</param>
+    public WalletManager(IWalletRpc rpc, IWalletContext ctx, IWalletSwitchNotice? switchNotice = null,
+        IWalletFolders? folders = null, IRemovedWalletCleanup? cleanup = null)
     {
         _rpc = rpc;
         _ctx = ctx;
         _switchNotice = switchNotice;
+        _folders = folders;
+        _cleanup = cleanup;
     }
 
     // The auto-loaded default wallet (conf `wallet=Primary`). Removing it would
@@ -68,6 +77,17 @@ public sealed class WalletManager : IWalletManager
         if (string.IsNullOrEmpty(name) || IsProtected(name))
             throw new InvalidOperationException($"\"{name}\" cannot be removed.");
 
+        // The folder is found and checked BEFORE anything is unloaded, and the node must list the
+        // wallet among its own: a removal that cannot be completed is not started. The folder used
+        // to be looked for under the platform's default data folder whatever node the window had
+        // been started for (found in the triage of bug-bounty round 23, 2026-12-23), so a window
+        // on a second node could delete a same-named wallet of the first.
+        if (_folders is null)
+            throw new InvalidOperationException("This window was not told where its node keeps its wallets, so nothing was removed.");
+        await _folders.FindAsync(name);
+        if (!(await _rpc.ListWalletDirAsync()).Contains(name))
+            throw new InvalidOperationException($"The node does not list \"{name}\" among the wallets in its wallet directory, so nothing was removed.");
+
         var wasActive = name == _ctx.Active;
 
         // Unload first so the daemon releases its file locks; otherwise the
@@ -79,7 +99,17 @@ public sealed class WalletManager : IWalletManager
             catch (RpcException ex) when (ex.Code == -18) { /* already unloaded */ }
         }
 
-        DeleteWalletDirectory(name);
+        await _folders.DeleteAsync(name);
+
+        // The keys are gone: whatever else was kept for this wallet goes with them. After the
+        // delete, never before it — a removal that failed must not have cost the user anything.
+        // Best effort: the wallet IS removed whatever happens here, and what was kept for it is
+        // unusable without it (a saved address is only ever offered after its wallet confirms it).
+        if (_cleanup is not null)
+        {
+            try { await _cleanup.ForgetWalletAsync(name); }
+            catch (Exception) { /* the window still has to move off the removed wallet below */ }
+        }
 
         if (wasActive)
         {
@@ -103,28 +133,5 @@ public sealed class WalletManager : IWalletManager
         var next = loaded.FirstOrDefault();
         if (!string.IsNullOrEmpty(next)) _switchNotice?.Record(from, next);
         _ctx.SetActive(next);
-    }
-
-    // Resolve <V2 datadir>\<walletName> and delete it. The datadir is the daemon's own
-    // default per platform (DaemonPaths: legacy %APPDATA% else %LOCALAPPDATA% on
-    // Windows, ~/Library/Application Support on macOS). Guards against path-traversal
-    // names and refuses any folder that doesn't actually hold a wallet.dat, so a stale
-    // selection can never delete an unrelated directory.
-    private static void DeleteWalletDirectory(string walletName)
-    {
-        if (string.IsNullOrWhiteSpace(walletName)
-            || walletName.Contains('/') || walletName.Contains('\\') || walletName.Contains(".."))
-            throw new InvalidOperationException("Unsafe wallet name.");
-
-        var dataDir = DaemonPaths.DefaultDataDir();
-        var walletDir = Path.Combine(dataDir, walletName);
-
-        if (!Directory.Exists(walletDir))
-            throw new DirectoryNotFoundException($"Wallet folder not found: {walletDir}");
-        if (!File.Exists(Path.Combine(walletDir, "wallet.dat")))
-            throw new InvalidOperationException(
-                $"\"{walletName}\" doesn't look like a wallet folder (no wallet.dat); not deleting.");
-
-        Directory.Delete(walletDir, recursive: true);
     }
 }

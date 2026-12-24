@@ -85,11 +85,11 @@ public class ForgetWalletTests
         // Bug-bounty report 2026-11-30: two waits had been earned (the second, 1 minute, still
         // running) when the wallet was forgotten. The next wallet began inside that minute, and
         // its first five misses earned 5 minutes, not 30 seconds.
-        var now = new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc);
+        var time = new FakeElapsedClock();
         var stored = new InMemoryAttemptLimiterState();
-        var attempts = new AttemptLimiter(stored) { Clock = () => now };
+        var attempts = new AttemptLimiter(stored, time);
         for (var i = 0; i < AttemptLimiter.MaxMisses; i++) attempts.Miss();
-        now += AttemptLimiter.Lockout;
+        time.Pass(AttemptLimiter.Lockout);
         for (var i = 0; i < AttemptLimiter.MaxMisses; i++) attempts.Miss();
         Assert.Equal(TimeSpan.FromMinutes(1), attempts.Wait);
         var service = new LiteWalletService(new Vault(), new NoChain());
@@ -98,7 +98,7 @@ public class ForgetWalletTests
         await service.ForgetDeviceWalletAsync(new InMemoryPinLock(), attempts);
 
         Assert.Equal(AttemptState.None, stored.Load());
-        var next = new AttemptLimiter(stored) { Clock = () => now };               // the next wallet on this device
+        var next = new AttemptLimiter(stored, time);               // the next wallet on this device
         Assert.Null(next.Wait);                                                     // was the rest of the minute
         for (var i = 1; i < AttemptLimiter.MaxMisses; i++) Assert.False(next.Miss());
         Assert.True(next.Miss());

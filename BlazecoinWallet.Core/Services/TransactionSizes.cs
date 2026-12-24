@@ -12,6 +12,9 @@ public static class TransactionSizes
     public const int Overhead = 10;
     /// <summary>A legacy P2PKH input with a compressed key.</summary>
     public const int LegacyInput = 148;
+    /// <summary>A legacy P2PKH input with an UNCOMPRESSED key (a 2014 paper wallet may hold one): the key in the
+    /// scriptSig is 65 bytes, not 33.</summary>
+    public const int LegacyUncompressedInput = 180;
     /// <summary>A legacy P2PKH output.</summary>
     public const int LegacyOutput = 34;
     /// <summary>A P2PQH input: outpoint 36 + length 3 + scriptSig 3,739 (ML-DSA-44 signature and key) + sequence 4 (PQ_SIGNATURES.md section 3.3).</summary>

@@ -142,6 +142,65 @@ public class PersonalNodeDataServiceTests
         Assert.Equal(LiteTxId.OfHex(rpc.LastSendHex), result.TxId);
     }
 
+    // ── a scan that failed is not an empty address (bug-bounty report 2026-12-23) ──
+
+    [Fact]
+    public async Task A_scan_that_failed_is_told_apart_from_an_address_that_holds_nothing()
+    {
+        var (data, rpc) = Build();
+
+        rpc.Results["scantxoutset"] = """{"success":true,"height":500,"unspents":[],"total_amount":0}""";
+        var empty = await data.LookUpUtxosAsync("Baddr");
+        Assert.True(empty.Answered);
+        Assert.Empty(empty.Coins);
+
+        rpc.Results["scantxoutset"] =
+            $$"""{"success":true,"height":500,"unspents":[{"txid":"{{new string('8', 64)}}","vout":0,"amount":0.10000000,"height":499}],"total_amount":0.1}""";
+        var held = await data.LookUpUtxosAsync("Baddr");
+        Assert.True(held.Answered);
+        Assert.Equal(10_000_000, Assert.Single(held.Coins).Amount);
+
+        rpc.Results["scantxoutset"] = """{"success":false}""";          // the node aborted the scan
+        Assert.False((await data.LookUpUtxosAsync("Baddr")).Answered);
+
+        rpc.ErrorFor = "scantxoutset";                                   // "Scan already in progress"
+        Assert.False((await data.LookUpUtxosAsync("Baddr")).Answered);
+
+        rpc.Dead = true;                                                 // the daemon is not running
+        var down = await data.LookUpUtxosAsync("Baddr");
+        Assert.False(down.Answered);
+        Assert.Empty(down.Coins);
+        Assert.Empty(await data.GetUtxosAsync("Baddr"));                 // the never-throw read is as it was
+    }
+
+    [Fact]
+    public async Task A_wallet_on_its_own_node_knows_when_the_node_did_not_answer()
+    {
+        var (data, rpc) = Build();
+        var own = LiteHdWallet.Restore(TestMnemonic).GetReceiveAddress(0);
+        rpc.Results["scantxoutset"] =
+            $$"""{"success":true,"height":500,"unspents":[{"txid":"{{new string('8', 64)}}","vout":0,"amount":0.10000000,"height":499}],"total_amount":0.1}""";
+        var service = new LiteWalletService(new InlineVault(TestMnemonic), data, utxoLookup: data);
+        await service.UnlockAsync();
+        using var watcher = new IncomingPaymentWatcher(service);
+        var events = new List<IncomingPayment>();
+        watcher.PaymentReceived += events.Add;
+        await watcher.PollOnceAsync();                                   // baseline: the coin that is there
+
+        rpc.Dead = true;                                                 // the daemon restarts
+        var card = await service.GetBalanceBreakdownAsync();
+        Assert.True(card.Incomplete);                                    // was a plain balance of 0
+        Assert.Equal(LiteWalletService.CoinReadFailedMessage, (await service.SendAsync(own, 1_000_000)).Error);
+        await watcher.PollOnceAsync();
+
+        rpc.Dead = false;
+        await watcher.PollOnceAsync();
+
+        Assert.Empty(events);                                            // was "Received 0.1 BLZ · 2 conf" for the old coin
+        Assert.False((await service.GetBalanceBreakdownAsync()).Incomplete);
+        Assert.Equal(10_000_000, await service.GetSpendableAsync());
+    }
+
     private sealed class InlineVault(string words) : ISeedVault
     {
         public Task<bool> HasWalletAsync() => Task.FromResult(true);

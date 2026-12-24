@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+
+  <!-- Tests of the desktop app's own classes (Services/*.cs) and Razor components (Components/**), which live in
+       the MAUI app project and cannot be referenced from a plain test project. The sources are LINKED from the app
+       project, not copied, so what runs here is what ships; the one platform call they make (the clipboard) is
+       stood in for by ClipboardStub.cs. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>BlazecoinWallet.Maui</RootNamespace>
+    <NoWarn>$(NoWarn);CS8618;CS0649;CA1416</NoWarn>
+    <!-- FakeDaemon\ is its own project (the stand-in node the launch tests start): not this project's sources. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);FakeDaemon\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="bunit" Version="1.40.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="NSubstitute" Version="5.3.0" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The app's own daemon-facing classes, as they are. -->
+    <Compile Include="..\Services\DaemonProcessManager.cs" Link="App\Services\DaemonProcessManager.cs" />
+    <Compile Include="..\Services\IDaemonProcessManager.cs" Link="App\Services\IDaemonProcessManager.cs" />
+    <Compile Include="..\Services\RpcAuthHandler.cs" Link="App\Services\RpcAuthHandler.cs" />
+    <Compile Include="..\Services\RpcCredentials.cs" Link="App\Services\RpcCredentials.cs" />
+    <Compile Include="..\Services\Ownership\*.cs" Link="App\Services\Ownership\%(Filename)%(Extension)" />
+    <Compile Include="..\Components\DaemonAwareComponent.cs" Link="Components\DaemonAwareComponent.cs" />
+    <Compile Include="..\Components\QuietRefresh.cs" Link="Components\QuietRefresh.cs" />
+    <!-- The app's own Razor components, as they are. -->
+    <Content Include="..\Components\WalletInitializer.razor" Link="Components\WalletInitializer.razor" />
+    <Content Include="..\Components\SignMessagePanel.razor" Link="Components\SignMessagePanel.razor" />
+    <Content Include="..\Components\DaemonError.razor" Link="Components\DaemonError.razor" />
+    <Content Include="..\Components\Pages\Receive.razor" Link="Components\Pages\Receive.razor" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BlazecoinWallet.Core\BlazecoinWallet.Core.csproj" />
+    <!-- Built with the tests, never referenced: the tests start its exe as "the node the wallet launched". -->
+    <ProjectReference Include="FakeDaemon\FakeDaemon.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

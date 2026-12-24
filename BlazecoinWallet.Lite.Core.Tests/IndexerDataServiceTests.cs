@@ -196,4 +196,67 @@ public class IndexerDataServiceTests
         Assert.NotNull(trace.Error);
         Assert.DoesNotContain("did not finish", trace.Error);   // not a budget verdict — the user stopped it
     }
+
+    // ── a listing that could not be had is not an empty listing (bug-bounty report 2026-12-23) ──
+
+    private const string OneCoin =
+        """[{"txId":"aa","outputIndex":1,"amount":500,"confirmations":42,"blockHeight":900,"isCoinbase":false}]""";
+
+    [Fact]
+    public async Task A_listing_that_was_had_says_so_with_coins_or_without()
+    {
+        var gw = new ScriptedGateway();
+        gw.ByPathSuffix["/utxos"] = (HttpStatusCode.OK, OneCoin);
+        var held = await Build(gw).LookUpUtxosAsync("Bxyz");
+        Assert.True(held.Answered);
+        Assert.Equal("aa", Assert.Single(held.Coins).TxId);
+
+        gw.ByPathSuffix["/utxos"] = (HttpStatusCode.OK, "[]");
+        var none = await Build(gw).LookUpUtxosAsync("Bxyz");
+        Assert.True(none.Answered);                                 // "this address holds nothing" IS an answer
+        Assert.Empty(none.Coins);
+
+        // 404 is how a source says "never seen on-chain", for a listing as for the address summary.
+        gw.ByPathSuffix.Clear();
+        var neverSeen = await Build(gw).LookUpUtxosAsync("Bxyz");
+        Assert.True(neverSeen.Answered);
+        Assert.Empty(neverSeen.Coins);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError, """{"error":"boom"}""")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, """{"error":"index not ready"}""")]
+    [InlineData(HttpStatusCode.TooManyRequests, "")]
+    [InlineData(HttpStatusCode.OK, "<html><body>502 Bad Gateway</body></html>")]
+    [InlineData(HttpStatusCode.OK, "")]
+    [InlineData(HttpStatusCode.OK, """{"items":[]}""")]             // not a listing
+    [InlineData(HttpStatusCode.OK, """[{"txId":"aa","outputIndex":1,"amo""")]                       // cut off
+    [InlineData(HttpStatusCode.OK, """[{"txId":"aa","outputIndex":1,"amount":500},{"outputIndex":2}]""")]   // a row that names no coin
+    public async Task A_listing_that_could_not_be_had_is_not_an_empty_listing(HttpStatusCode status, string body)
+    {
+        var gw = new ScriptedGateway();
+        gw.ByPathSuffix["/utxos"] = (status, body);
+        var svc = Build(gw);
+
+        var lookup = await svc.LookUpUtxosAsync("Bxyz");
+
+        Assert.False(lookup.Answered);                              // was: indistinguishable from "no coins"
+        Assert.Empty(lookup.Coins);                                 // and never part of a listing
+        Assert.Empty(await svc.GetUtxosAsync("Bxyz"));              // the never-throw read is as it was
+    }
+
+    [Fact]
+    public async Task An_unreachable_gateway_and_a_cancelled_read_are_not_answers_either()
+    {
+        Assert.False((await Build(new ScriptedGateway { Dead = true }).LookUpUtxosAsync("Bxyz")).Answered);
+        Assert.False((await Build(new ScriptedGateway { Fault = new TaskCanceledException("budget", new TimeoutException()) })
+            .LookUpUtxosAsync("Bxyz")).Answered);
+
+        var gw = new ScriptedGateway { Fault = new OperationCanceledException() };
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+        var cancelled = await Build(gw).LookUpUtxosAsync("Bxyz", caller.Token);   // does not throw
+        Assert.Same(UtxoLookup.NotAnswered, cancelled);
+        Assert.Empty(UtxoLookup.NotAnswered.Coins);
+    }
 }
